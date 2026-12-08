@@ -25,7 +25,8 @@ use super::tables::{
 };
 use crate::aac::sbr::types::{QMF_BANDS, QmfFrame};
 
-/// The transient attenuator G_TransientRatio(i, n) of a frame, indexed `[i][n]`.
+/// The transient attenuator G_TransientRatio(i, n) of a frame, indexed `[i][n]`. The first
+/// numQMFSlots entries of each stereo band are used.
 pub(super) type TransientGains = [[f32; NUM_QMF_SLOTS]; MAX_NR_PAR_BANDS];
 
 /// The maximum number of all-pass filtered bands, NR_ALLPASS_BANDS of the 34 stereo bands
@@ -342,7 +343,8 @@ impl Decorrelator {
     }
 
     /// Transient detection (8.6.4.5.3): compute the transient attenuator G_TransientRatio(i, n) of
-    /// all QMF slots n of a frame for all stereo bands i, and write it to `gain[i][n]`.
+    /// the QMF slots n < `num_slots` of a frame for all stereo bands i, and write it to
+    /// `gain[i][n]`.
     ///
     /// The hybrid sub subband samples s_k(n) are `sub[n][k]` for the sub subbands of the split QMF
     /// subbands, and the unsplit QMF subbands of `input` for the other hybrid bands.
@@ -352,7 +354,12 @@ impl Decorrelator {
         sub: &[[Complex<f32>; MAX_NUM_SUB_QMF_BANDS]; NUM_QMF_SLOTS],
         input: &QmfFrame,
         gain: &mut TransientGains,
+        num_slots: usize,
     ) {
+        let num_slots = num_slots.min(NUM_QMF_SLOTS);
+        let sub = &sub[..num_slots];
+        let input = &input[..num_slots];
+
         // The input power P(i, n), accumulated in `gain` in the order of increasing k, for all n
         // at once.
         for g in gain.iter_mut() {
@@ -389,7 +396,7 @@ impl Decorrelator {
         for (g, ((peak_decay_nrg, smooth_nrg), smooth_diff_nrg)) in
             gain.iter_mut().zip(states).take(config.nr_par_bands())
         {
-            for g_n in g.iter_mut() {
+            for g_n in g[..num_slots].iter_mut() {
                 let p = *g_n;
                 // Peak decay.
                 let decayed = alpha * *peak_decay_nrg;
@@ -479,7 +486,7 @@ mod tests {
         }
 
         let mut gain = [[0.0; NUM_QMF_SLOTS]; MAX_NR_PAR_BANDS];
-        dec.transient_gains(config, &sub, &input, &mut gain);
+        dec.transient_gains(config, &sub, &input, &mut gain, NUM_QMF_SLOTS);
 
         let mut d_out = vec![[ZERO; NUM_QMF_SLOTS]; MAX_NR_BANDS];
         for n in 0..NUM_QMF_SLOTS {

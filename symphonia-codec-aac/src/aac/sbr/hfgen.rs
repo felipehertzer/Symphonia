@@ -17,7 +17,8 @@ use crate::aac::sbr::types::{
 };
 
 /// Number of QMF subsamples of the matrices X_Low and X_High: numTimeSlots * RATE + t_HFGen
-/// (4.6.18.5).
+/// (4.6.18.5), for 1024-sample AAC frames. For 960-sample frames, only the first 38 QMF subsamples
+/// are used.
 pub const X_SLOTS: usize = QMF_SLOTS + T_HF_GEN;
 
 /// The matrix X_Low (4.6.18.5), indexed `[l][k]`, 0 <= l < numTimeSlots * RATE + t_HFGen and
@@ -104,6 +105,9 @@ impl HfGenerator {
     /// Generate the high band X_High(k, l + t_HFAdj) for `slots.start <= l < slots.end` from X_Low
     /// by patching (4.6.18.6.3).
     ///
+    /// `x_low` holds the numTimeSlots * RATE + t_HFGen QMF subsamples of X_Low of the frame: 40, or
+    /// 38 for 960-sample frames.
+    ///
     /// `slots` is RATE * t_E(0)..RATE * t_E(L_E). The chirp factors must have been calculated for
     /// the current frame with [`HfGenerator::update_chirp_factors`]. Subbands of X_High that are
     /// not covered by a patch are left unchanged. The subbands covered by a patch are also
@@ -112,15 +116,22 @@ impl HfGenerator {
     /// ignored.
     pub fn generate(
         &mut self,
-        x_low: &XLow,
+        x_low: &[[Complex<f32>; QMF_ANALYSIS_BANDS]],
         kx: usize,
         patches: &[Patch],
         f_table_noise: &[usize],
         slots: Range<usize>,
         x_high: &mut XHigh,
     ) {
+        let x_low = &x_low[..x_low.len().min(X_SLOTS)];
+
+        // X_Low has at least t_HFGen QMF subsamples.
+        if x_low.len() < T_HF_GEN {
+            return;
+        }
+
         // The QMF subsamples X_Low(p, l + t_HFAdj - 2) to X_Low(p, l + t_HFAdj) must be available.
-        let slots = slots.start..slots.end.min(X_SLOTS - T_HF_ADJ);
+        let slots = slots.start..slots.end.min(x_low.len() - T_HF_ADJ);
 
         // The parts of the patches within the matrices: the first target subband k, the first
         // source subband p, and the number of subbands. The first target subband of patch i is
@@ -343,8 +354,11 @@ fn covariance_terms<const FIRST: bool, const LAST: bool>(
 /// Calculate the prediction coefficients alpha_0(k) and alpha_1(k) of the low band subbands k in
 /// `subbands` with the covariance method (4.6.18.6.2), and write them to `alpha0[k]` and
 /// `alpha1[k]`. `subbands` must be within 0..32.
+///
+/// `x_low` holds the numTimeSlots * RATE + t_HFGen QMF subsamples of X_Low (see
+/// [`HfGenerator::generate`]).
 fn prediction_coefficients(
-    x_low: &XLow,
+    x_low: &[[Complex<f32>; QMF_ANALYSIS_BANDS]],
     subbands: Range<usize>,
     alpha0: &mut [Complex<f32>; QMF_ANALYSIS_BANDS],
     alpha1: &mut [Complex<f32>; QMF_ANALYSIS_BANDS],
@@ -354,12 +368,14 @@ fn prediction_coefficients(
     // phi_k(i, j) = sum_{n=0}^{numTimeSlots * RATE + 6 - 1} X_Low(k, n - i + t_HFAdj) *
     //               conj(X_Low(k, n - j + t_HFAdj))
     //
-    // With x(l) = X_Low(k, l) and t_HFAdj = 2, the products x(l + 1) * conj(x(l)) contribute to
-    // phi_k(1, 2) for 0 <= l < 38 and to phi_k(0, 1) for 1 <= l < 39, and the energies |x(l)|^2
-    // to phi_k(2, 2) for 0 <= l < 38 and to phi_k(1, 1) for 1 <= l < 39. Each product is
-    // computed once. The sums of all subbands are accumulated together, in the order of
-    // increasing l.
-    const NUM_TERMS: usize = QMF_SLOTS + 6;
+    // With x(l) = X_Low(k, l), t_HFAdj = 2, and T = numTimeSlots * RATE + 6 (38, or 36 for
+    // 960-sample frames), the products x(l + 1) * conj(x(l)) contribute to phi_k(1, 2) for
+    // 0 <= l < T and to phi_k(0, 1) for 1 <= l < T + 1, and the energies |x(l)|^2 to phi_k(2, 2)
+    // for 0 <= l < T and to phi_k(1, 1) for 1 <= l < T + 1. Each product is computed once. The
+    // sums of all subbands are accumulated together, in the order of increasing l.
+    //
+    // X_Low has numTimeSlots * RATE + t_HFGen = T + 2 QMF subsamples.
+    let num_terms = x_low.len() - T_HF_GEN + 6;
 
     let range = subbands.start.min(N)..subbands.end.min(N);
 
@@ -372,10 +388,10 @@ fn prediction_coefficients(
     };
 
     cov.add::<true, false>(range.clone(), &x_low[0], &x_low[1], &x_low[2]);
-    for l in 1..NUM_TERMS {
+    for l in 1..num_terms {
         cov.add::<true, true>(range.clone(), &x_low[l], &x_low[l + 1], &x_low[l + 2]);
     }
-    let l = NUM_TERMS;
+    let l = num_terms;
     cov.add::<false, true>(range.clone(), &x_low[l], &x_low[l + 1], &x_low[l + 1]);
 
     let zero = Complex::new(0.0f64, 0.0);
@@ -564,7 +580,7 @@ mod tests {
             let mut alpha0 = [Complex::new(0.0, 0.0); QMF_ANALYSIS_BANDS];
             let mut alpha1 = [Complex::new(0.0, 0.0); QMF_ANALYSIS_BANDS];
             let range = trial % 5..QMF_ANALYSIS_BANDS - trial % 3;
-            prediction_coefficients(&x_low, range.clone(), &mut alpha0, &mut alpha1);
+            prediction_coefficients(&x_low[..], range.clone(), &mut alpha0, &mut alpha1);
             for k in range {
                 assert_eq!((alpha0[k], alpha1[k]), reference_coefficients(&x_low, k), "k={}", k);
             }
@@ -613,7 +629,7 @@ mod tests {
         // The coefficients of a subband do not depend on the other subbands computed with it.
         let mut alpha0 = [Complex::new(0.0, 0.0); QMF_ANALYSIS_BANDS];
         let mut alpha1 = [Complex::new(0.0, 0.0); QMF_ANALYSIS_BANDS];
-        prediction_coefficients(&x_low, 0..QMF_ANALYSIS_BANDS, &mut alpha0, &mut alpha1);
+        prediction_coefficients(&x_low[..], 0..QMF_ANALYSIS_BANDS, &mut alpha0, &mut alpha1);
         for k in 0..QMF_ANALYSIS_BANDS {
             assert_eq!((alpha0[k], alpha1[k]), coefficients(&x_low, k));
         }
@@ -663,7 +679,7 @@ mod tests {
         let slots = 2..34;
 
         let mut x_high = zero_high();
-        hf_gen.generate(&x_low, kx, &patches, &f_table_noise, slots.clone(), &mut x_high);
+        hf_gen.generate(&x_low[..], kx, &patches, &f_table_noise, slots.clone(), &mut x_high);
 
         let mut k = kx;
         for patch in &patches {
@@ -709,7 +725,7 @@ mod tests {
             Patch { num_subbands: 3, start_subband: 5 },
         ];
         let mut x_high = zero_high();
-        hf_gen.generate(&x_low, 20, &patches, &[20, 24, 27], 4..30, &mut x_high);
+        hf_gen.generate(&x_low[..], 20, &patches, &[20, 24, 27], 4..30, &mut x_high);
 
         for l in 0..X_SLOTS {
             // The QMF subsamples 4 and 5 are work space.
@@ -733,8 +749,8 @@ mod tests {
             Patch { num_subbands: 40, start_subband: 30 },
             Patch { num_subbands: usize::MAX, start_subband: usize::MAX },
         ];
-        hf_gen.generate(&x_low, 60, &patches, &[], 0..100, &mut x_high);
+        hf_gen.generate(&x_low[..], 60, &patches, &[], 0..100, &mut x_high);
         let empty = std::ops::Range { start: 50, end: 10 };
-        hf_gen.generate(&x_low, usize::MAX, &patches, &[1, 2], empty, &mut x_high);
+        hf_gen.generate(&x_low[..], usize::MAX, &patches, &[1, 2], empty, &mut x_high);
     }
 }

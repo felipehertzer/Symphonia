@@ -88,7 +88,8 @@ impl Pulse {
         for pno in 0..self.number_pulse {
             k += self.pulse_offset[pno] as usize;
 
-            if k >= 1024 {
+            // Pulses are only applied to long windows, whose last band ends at the frame length.
+            if k >= bands[bands.len() - 1] {
                 return;
             }
 

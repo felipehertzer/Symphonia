@@ -29,15 +29,20 @@ use crate::aac::ps::PsDecoder;
 use channel::SbrChannelProcessor;
 use qmf::QmfSynthesis;
 use syntax::SbrBitstreamDecoder;
-use types::{PS_LOOKAHEAD, QMF_ANALYSIS_BANDS, QMF_BANDS, QMF_SLOTS, QmfFrame, QmfSlots, SbrFrame};
+use types::{
+    NUM_TIME_SLOTS, NUM_TIME_SLOTS_960, PS_LOOKAHEAD, QMF_ANALYSIS_BANDS, QMF_BANDS, QMF_SLOTS,
+    QmfFrame, QmfSlots, RATE, SbrFrame,
+};
 
-/// The number of time-domain samples per channel of one AAC core frame (numTimeSlots * RATE * 32
-/// for 1024-sample frames).
+/// The maximum number of time-domain samples per channel of one AAC core frame (numTimeSlots *
+/// RATE * 32 for 1024-sample frames).
 pub const CORE_FRAME_LEN: usize = QMF_SLOTS * QMF_ANALYSIS_BANDS;
 
-/// The number of time-domain output samples per channel of one SBR frame (numTimeSlots * RATE * 64
-/// for 1024-sample core frames).
-pub const SBR_FRAME_LEN: usize = QMF_SLOTS * QMF_BANDS;
+/// Get numTimeSlots, the number of SBR time slots of an SBR frame, for AAC core frames of
+/// `frame_len` samples: 16 for 1024-sample frames, and 15 for 960-sample frames.
+pub fn num_time_slots(frame_len: usize) -> usize {
+    (frame_len / (RATE * QMF_ANALYSIS_BANDS)).clamp(NUM_TIME_SLOTS_960, NUM_TIME_SLOTS)
+}
 
 const ZERO: Complex<f32> = Complex { re: 0.0, im: 0.0 };
 
@@ -66,6 +71,8 @@ pub struct SbrElement {
     qmf: Vec<QmfFrame>,
     /// The SBR data decoded for the current frame, if any.
     frame: Option<SbrFrame>,
+    /// The number of QMF subsamples per frame, numTimeSlots * RATE.
+    num_slots: usize,
     /// True if the SBR data of the last payload was decoded successfully. Used to report decoding
     /// errors once, rather than for every frame until the decoder re-synchronizes.
     synced: bool,
@@ -78,23 +85,31 @@ impl SbrElement {
     ///
     /// If `ps` is true and the element has one core channel, the element uses the PS tool and
     /// produces two output channels (Annex 8.A).
-    pub fn new(num_channels: usize, ps: bool) -> Self {
+    ///
+    /// `num_time_slots` is numTimeSlots, the number of SBR time slots per frame: 16 for 1024-sample
+    /// AAC core frames, or 15 for 960-sample frames (see [`num_time_slots`]). Other values are
+    /// clamped to this range.
+    pub fn new(num_channels: usize, ps: bool, num_time_slots: usize) -> Self {
         let num_channels = num_channels.clamp(1, 2);
         let ps = ps && num_channels == 1;
         let num_outputs = if ps { 2 } else { num_channels };
 
+        let num_time_slots = num_time_slots.clamp(NUM_TIME_SLOTS_960, NUM_TIME_SLOTS);
+        let num_slots = RATE * num_time_slots;
+
         SbrElement {
-            bitstream: SbrBitstreamDecoder::new(num_channels == 2),
-            channels: (0..num_channels).map(|_| SbrChannelProcessor::new()).collect(),
+            bitstream: SbrBitstreamDecoder::new(num_channels == 2, num_time_slots),
+            channels: (0..num_channels).map(|_| SbrChannelProcessor::new(num_slots)).collect(),
             synthesis: (0..num_outputs).map(|_| QmfSynthesis::new()).collect(),
             ps: ps.then(|| {
                 Box::new(PsStage {
-                    decoder: PsDecoder::new(),
+                    decoder: PsDecoder::new(num_slots),
                     out: [[[ZERO; QMF_BANDS]; QMF_SLOTS]; 2],
                 })
             }),
             qmf: vec![[[ZERO; QMF_BANDS]; QMF_SLOTS + PS_LOOKAHEAD]; num_channels],
             frame: None,
+            num_slots,
             synced: false,
         }
     }
@@ -183,9 +198,9 @@ impl SbrElement {
 
     /// Process the current frame.
     ///
-    /// `core` holds the 1024 time-domain samples of each core channel of the element, and the 2048
-    /// samples of each output channel are written to `out`. This must be called for every frame,
-    /// whether or not it carried SBR data.
+    /// `core` holds the time-domain samples of each core channel of the element, 1024 (or 960)
+    /// samples, and the 2048 (or 1920) samples of each output channel are written to `out`. This
+    /// must be called for every frame, whether or not it carried SBR data.
     pub fn process(&mut self, core: &[&[f32]], out: &mut [&mut [f32]]) {
         let frame = self.frame.take();
 
@@ -231,10 +246,11 @@ impl SbrElement {
         };
 
         // The 64-band QMF synthesis of each output channel (4.6.18.4.2).
+        let num_slots = self.num_slots;
         for (i, synthesis) in self.synthesis.iter_mut().enumerate() {
             let x = match ps_out {
-                Some(ps_out) => ps_out.get(i).map(|x| &x[..]),
-                None => self.qmf.get(i).map(|x| &x[..QMF_SLOTS]),
+                Some(ps_out) => ps_out.get(i).map(|x| &x[..num_slots]),
+                None => self.qmf.get(i).map(|x| &x[..num_slots]),
             };
             synthesize(synthesis, x.unwrap_or_default(), out.get_mut(i));
         }
@@ -268,6 +284,10 @@ mod tests {
     use super::*;
     use crate::aac::sbr::qmf::QmfAnalysis;
 
+    /// The number of time-domain output samples per channel of one SBR frame for 1024-sample core
+    /// frames.
+    const SBR_FRAME_LEN: usize = QMF_SLOTS * QMF_BANDS;
+
     /// The delay, in output samples, of X relative to the analysis of the core signal when no SBR
     /// data is present: X(l) = X_Low(l + t_HFAdj), where X_Low starts t_HFGen subsamples before
     /// the current frame (4.6.18.5).
@@ -286,16 +306,24 @@ mod tests {
     /// Process the core signal `core` (one channel per entry) with `element`, without SBR data,
     /// and return the output signal of each output channel.
     fn process_frames(element: &mut SbrElement, core: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        let num_frames = core[0].len() / CORE_FRAME_LEN;
-        let mut out = vec![vec![0.0f32; num_frames * SBR_FRAME_LEN]; element.num_output_channels()];
+        process_frames_len(element, core, CORE_FRAME_LEN)
+    }
+
+    /// Like `process_frames`, for core frames of `frame_len` samples.
+    fn process_frames_len(
+        element: &mut SbrElement,
+        core: &[Vec<f32>],
+        frame_len: usize,
+    ) -> Vec<Vec<f32>> {
+        let num_frames = core[0].len() / frame_len;
+        let out_len = 2 * frame_len;
+        let mut out = vec![vec![0.0f32; num_frames * out_len]; element.num_output_channels()];
 
         for i in 0..num_frames {
             let frame: Vec<&[f32]> =
-                core.iter().map(|c| &c[i * CORE_FRAME_LEN..(i + 1) * CORE_FRAME_LEN]).collect();
-            let mut dst: Vec<&mut [f32]> = out
-                .iter_mut()
-                .map(|o| &mut o[i * SBR_FRAME_LEN..(i + 1) * SBR_FRAME_LEN])
-                .collect();
+                core.iter().map(|c| &c[i * frame_len..(i + 1) * frame_len]).collect();
+            let mut dst: Vec<&mut [f32]> =
+                out.iter_mut().map(|o| &mut o[i * out_len..(i + 1) * out_len]).collect();
             element.process(&frame, &mut dst);
         }
 
@@ -306,14 +334,14 @@ mod tests {
     fn verify_element_configuration() {
         let cases = [(1, false, 1, 1), (1, true, 1, 2), (2, false, 2, 2), (2, true, 2, 2)];
         for (num_channels, ps, expected_channels, expected_outputs) in cases {
-            let element = SbrElement::new(num_channels, ps);
+            let element = SbrElement::new(num_channels, ps, NUM_TIME_SLOTS);
             assert_eq!(element.num_channels(), expected_channels);
             assert_eq!(element.num_output_channels(), expected_outputs);
             assert_eq!(element.ps.is_some(), ps && num_channels == 1);
         }
 
-        assert_eq!(SbrElement::new(0, false).num_channels(), 1);
-        assert_eq!(SbrElement::new(3, false).num_channels(), 2);
+        assert_eq!(SbrElement::new(0, false, NUM_TIME_SLOTS).num_channels(), 1);
+        assert_eq!(SbrElement::new(3, false, NUM_TIME_SLOTS).num_channels(), 2);
     }
 
     #[test]
@@ -322,7 +350,7 @@ mod tests {
         // the 64-band synthesis filterbanks, delayed by the low band delay of the SBR tool.
         let core = core_signal(6);
 
-        let mut element = SbrElement::new(1, false);
+        let mut element = SbrElement::new(1, false, NUM_TIME_SLOTS);
         let out = process_frames(&mut element, std::slice::from_ref(&core));
 
         let mut analysis = QmfAnalysis::new();
@@ -345,13 +373,81 @@ mod tests {
     }
 
     #[test]
+    fn verify_num_time_slots() {
+        assert_eq!(num_time_slots(1024), NUM_TIME_SLOTS);
+        assert_eq!(num_time_slots(960), NUM_TIME_SLOTS_960);
+        assert_eq!(SbrElement::new(1, false, NUM_TIME_SLOTS_960).num_slots, 30);
+        assert_eq!(SbrElement::new(1, false, NUM_TIME_SLOTS).num_slots, 32);
+        assert_eq!(SbrElement::new(1, false, 0).num_slots, 30);
+        assert_eq!(SbrElement::new(1, false, 100).num_slots, 32);
+    }
+
+    #[test]
+    fn verify_upsampling_960() {
+        // Without SBR data, the SBR tool is a linear, time-invariant filter: the output for 960-
+        // and 1024-sample core frames of the same signal is the same, with and without PS.
+        let core = core_signal(15);
+        assert_eq!(core.len() % 960, 0);
+
+        for ps in [false, true] {
+            let a = process_frames_len(
+                &mut SbrElement::new(1, ps, NUM_TIME_SLOTS),
+                std::slice::from_ref(&core),
+                1024,
+            );
+            let b = process_frames_len(
+                &mut SbrElement::new(1, ps, NUM_TIME_SLOTS_960),
+                std::slice::from_ref(&core),
+                960,
+            );
+            assert_eq!(a.len(), b.len());
+            for (a, b) in a.iter().zip(&b) {
+                assert_eq!(a.len(), b.len());
+                assert_eq!(a, b);
+            }
+            assert!(b[0].iter().map(|s| s * s).sum::<f32>() > 1.0);
+        }
+    }
+
+    #[test]
+    fn verify_sbr_data_960() {
+        use crate::aac::sbr::syntax::tests::{frame1, frame2};
+
+        // SBR data of 960-sample frames: the time borders of FIXFIX frames end at numTimeSlots =
+        // 15, and the 30 QMF subsamples of a frame produce 1920 output samples.
+        let core = core_signal(4);
+        let mut element = SbrElement::new(1, false, NUM_TIME_SLOTS_960);
+
+        let (first, second) = (frame1(false), frame2());
+        for (i, frame) in core.chunks(960).enumerate() {
+            let (buf, len) = if i == 0 { &first } else { &second };
+            element.start_frame();
+            assert!(element.decode_payload(buf, *len, false, 44100));
+            let data = element.frame.as_ref().unwrap();
+            if i == 0 {
+                assert_eq!(data.channels[0].t_env[..3], [0, 8, 15]);
+            }
+            else {
+                assert_eq!(data.channels[0].t_env[..2], [0, 15]);
+            }
+
+            let mut out = vec![f32::NAN; 1920];
+            element.process(&[frame], &mut [&mut out[..]]);
+            assert!(out.iter().all(|s| s.is_finite()));
+            if i > 0 {
+                assert!(out.iter().map(|s| s * s).sum::<f32>() > 1.0);
+            }
+        }
+    }
+
+    #[test]
     fn verify_ps_element_without_ps_data() {
         // Without ps_data(), an element with PS outputs the monaural signal in both channels
         // (Annex 8.A.1).
         let core = vec![core_signal(4)];
 
-        let mono = process_frames(&mut SbrElement::new(1, false), &core);
-        let stereo = process_frames(&mut SbrElement::new(1, true), &core);
+        let mono = process_frames(&mut SbrElement::new(1, false, NUM_TIME_SLOTS), &core);
+        let stereo = process_frames(&mut SbrElement::new(1, true, NUM_TIME_SLOTS), &core);
 
         assert_eq!(stereo.len(), 2);
         assert_eq!(stereo[0], mono[0]);
@@ -364,9 +460,10 @@ mod tests {
         let a = core_signal(3);
         let b: Vec<f32> = a.iter().map(|s| -0.5 * s).collect();
 
-        let pair = process_frames(&mut SbrElement::new(2, false), &[a.clone(), b.clone()]);
-        let left = process_frames(&mut SbrElement::new(1, false), &[a]);
-        let right = process_frames(&mut SbrElement::new(1, false), &[b]);
+        let pair =
+            process_frames(&mut SbrElement::new(2, false, NUM_TIME_SLOTS), &[a.clone(), b.clone()]);
+        let left = process_frames(&mut SbrElement::new(1, false, NUM_TIME_SLOTS), &[a]);
+        let right = process_frames(&mut SbrElement::new(1, false, NUM_TIME_SLOTS), &[b]);
 
         assert_eq!(pair[0], left[0]);
         assert_eq!(pair[1], right[0]);
@@ -379,8 +476,8 @@ mod tests {
         let core = core_signal(3);
         let frames: Vec<&[f32]> = core.chunks(CORE_FRAME_LEN).collect();
 
-        let mut a = SbrElement::new(1, true);
-        let mut b = SbrElement::new(1, true);
+        let mut a = SbrElement::new(1, true, NUM_TIME_SLOTS);
+        let mut b = SbrElement::new(1, true, NUM_TIME_SLOTS);
 
         let mut out_a = [vec![0.0f32; SBR_FRAME_LEN], vec![0.0f32; SBR_FRAME_LEN]];
         let mut out_b = [vec![0.0f32; SBR_FRAME_LEN], vec![0.0f32; 100]];
@@ -399,7 +496,7 @@ mod tests {
 
         // Missing core channels are silent.
         let mut silent = vec![0.0f32; SBR_FRAME_LEN];
-        let mut c = SbrElement::new(2, false);
+        let mut c = SbrElement::new(2, false, NUM_TIME_SLOTS);
         c.process(&[], &mut [&mut silent]);
         assert!(silent.iter().all(|&s| s == 0.0));
         c.process(&[&frames[0][..10]], &mut [&mut silent[..5]]);
@@ -410,13 +507,13 @@ mod tests {
         use crate::aac::sbr::syntax::tests::{frame1, frame2};
 
         let core = core_signal(1);
-        let mut element = SbrElement::new(1, false);
+        let mut element = SbrElement::new(1, false, NUM_TIME_SLOTS);
 
         // Start a frame, decode its SBR payload, if any, and process it.
         let frame = |element: &mut SbrElement, payload: Option<&(Vec<u8>, usize)>| {
             element.start_frame();
-            let decoded = payload
-                .is_some_and(|(buf, len)| element.decode_payload(buf, *len, false, 44100));
+            let decoded =
+                payload.is_some_and(|(buf, len)| element.decode_payload(buf, *len, false, 44100));
             let mut out = vec![0.0f32; SBR_FRAME_LEN];
             element.process(&[&core[..]], &mut [&mut out[..]]);
             decoded
@@ -441,7 +538,7 @@ mod tests {
     fn verify_reset_and_invalid_payloads() {
         let core = vec![core_signal(3)];
 
-        let mut element = SbrElement::new(1, true);
+        let mut element = SbrElement::new(1, true, NUM_TIME_SLOTS);
         let first = process_frames(&mut element, &core);
 
         // Invalid payloads do not provide SBR data.

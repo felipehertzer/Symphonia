@@ -403,10 +403,13 @@ fn read_extended_data(bs: &mut SbrBitReader<'_>, mut ps: Option<&mut PsDecoder>)
 }
 
 /// Read sbr_single_channel_element() (Table 4.65), and decode and dequantize the scalefactors.
+///
+/// `num_time_slots` is numTimeSlots, the number of SBR time slots of the frame.
 fn decode_sce(
     bs: &mut SbrBitReader<'_>,
     header: &SbrHeader,
     tables: &FreqBandTables,
+    num_time_slots: usize,
     history: &mut [DeltaHistory; 2],
     ps: Option<&mut PsDecoder>,
     frame: &mut SbrFrame,
@@ -423,7 +426,7 @@ fn decode_sce(
     // The amplitude resolution may be changed by sbr_grid() for this frame.
     let mut bs_amp_res = header.bs_amp_res;
 
-    ch.set_grid(read_grid(bs, &mut bs_amp_res)?);
+    ch.set_grid(read_grid(bs, &mut bs_amp_res, num_time_slots)?);
     read_dtdf(bs, &mut ch)?;
     read_invf(bs, n_q, &mut ch)?;
     read_envelope(bs, tables, &mut ch, false, bs_amp_res)?;
@@ -446,10 +449,13 @@ fn decode_sce(
 
 /// Read sbr_channel_pair_element() (Table 4.66), and decode, dequantize, and stereo decode the
 /// scalefactors.
+///
+/// `num_time_slots` is numTimeSlots, the number of SBR time slots of the frame.
 fn decode_cpe(
     bs: &mut SbrBitReader<'_>,
     header: &SbrHeader,
     tables: &FreqBandTables,
+    num_time_slots: usize,
     history: &mut [DeltaHistory; 2],
     frame: &mut SbrFrame,
 ) -> Result<()> {
@@ -474,7 +480,7 @@ fn decode_cpe(
 
     if bs_coupling {
         // Both channels share the time/frequency grid and the inverse filtering modes.
-        let grid = read_grid(bs, &mut bs_amp_res)?;
+        let grid = read_grid(bs, &mut bs_amp_res, num_time_slots)?;
         ch0.set_grid(grid);
         ch1.set_grid(grid);
 
@@ -489,8 +495,8 @@ fn decode_cpe(
         read_noise(bs, n_q, &mut ch1, true)?;
     }
     else {
-        ch0.set_grid(read_grid(bs, &mut bs_amp_res)?);
-        ch1.set_grid(read_grid(bs, &mut bs_amp_res1)?);
+        ch0.set_grid(read_grid(bs, &mut bs_amp_res, num_time_slots)?);
+        ch1.set_grid(read_grid(bs, &mut bs_amp_res1, num_time_slots)?);
 
         read_dtdf(bs, &mut ch0)?;
         read_dtdf(bs, &mut ch1)?;
@@ -567,6 +573,8 @@ enum ConfigUpdate {
 pub struct SbrBitstreamDecoder {
     /// True for a channel pair element.
     is_cpe: bool,
+    /// numTimeSlots, the number of SBR time slots per frame: 16, or 15 for 960-sample AAC frames.
+    num_time_slots: usize,
     /// The active SBR header and frequency band tables, if a header was received.
     config: Option<SbrConfig>,
     /// The history for delta decoding in the time direction of each channel.
@@ -574,9 +582,11 @@ pub struct SbrBitstreamDecoder {
 }
 
 impl SbrBitstreamDecoder {
-    /// Create a decoder for a single channel element (`is_cpe == false`) or a channel pair element.
-    pub fn new(is_cpe: bool) -> Self {
-        Self { is_cpe, config: None, history: Default::default() }
+    /// Create a decoder for a single channel element (`is_cpe == false`) or a channel pair element
+    /// with frames of `num_time_slots` SBR time slots (numTimeSlots): 16 for 1024-sample AAC
+    /// frames, or 15 for 960-sample frames.
+    pub fn new(is_cpe: bool, num_time_slots: usize) -> Self {
+        Self { is_cpe, num_time_slots, config: None, history: Default::default() }
     }
 
     /// Reset all state, as if no SBR data was ever decoded.
@@ -742,11 +752,13 @@ impl SbrBitstreamDecoder {
 
         let mut frame = SbrFrame { reset, ..Default::default() };
 
+        let num_time_slots = self.num_time_slots;
+
         if self.is_cpe {
-            decode_cpe(&mut bs, header, tables, &mut history, &mut frame)?;
+            decode_cpe(&mut bs, header, tables, num_time_slots, &mut history, &mut frame)?;
         }
         else {
-            decode_sce(&mut bs, header, tables, &mut history, ps, &mut frame)?;
+            decode_sce(&mut bs, header, tables, num_time_slots, &mut history, ps, &mut frame)?;
         }
 
         // The frame was decoded successfully: commit the new state.
@@ -772,7 +784,7 @@ impl SbrBitstreamDecoder {
 pub(in crate::aac::sbr) mod tests {
     use super::*;
 
-    use crate::aac::sbr::types::MAX_ENVELOPES;
+    use crate::aac::sbr::types::{MAX_ENVELOPES, NUM_TIME_SLOTS, QMF_SLOTS};
 
     use SbrHuffmanTable::*;
 
@@ -1014,7 +1026,7 @@ pub(in crate::aac::sbr) mod tests {
 
     #[test]
     fn verify_sce_frames() {
-        let mut dec = SbrBitstreamDecoder::new(false);
+        let mut dec = SbrBitstreamDecoder::new(false, NUM_TIME_SLOTS);
         assert!(dec.header().is_none() && dec.freq_bands().is_none());
 
         let (buf, len) = frame1(false);
@@ -1040,7 +1052,7 @@ pub(in crate::aac::sbr) mod tests {
 
     #[test]
     fn verify_sce_frames_with_crc() {
-        let mut dec = SbrBitstreamDecoder::new(false);
+        let mut dec = SbrBitstreamDecoder::new(false, NUM_TIME_SLOTS);
 
         let (buf, len) = frame1(true);
         let frame = dec.decode(&buf, len, true, SBR_RATE, None).unwrap().unwrap();
@@ -1068,7 +1080,7 @@ pub(in crate::aac::sbr) mod tests {
 
     #[test]
     fn verify_no_header() {
-        let mut dec = SbrBitstreamDecoder::new(false);
+        let mut dec = SbrBitstreamDecoder::new(false, NUM_TIME_SLOTS);
 
         // Without a header, the frame cannot be decoded.
         let (buf, len) = frame2();
@@ -1085,7 +1097,7 @@ pub(in crate::aac::sbr) mod tests {
 
     #[test]
     fn verify_invalid_header_discards_config() {
-        let mut dec = SbrBitstreamDecoder::new(false);
+        let mut dec = SbrBitstreamDecoder::new(false, NUM_TIME_SLOTS);
         let (buf1, len1) = frame1(false);
         assert!(dec.decode(&buf1, len1, false, SBR_RATE, None).unwrap().is_some());
 
@@ -1114,7 +1126,7 @@ pub(in crate::aac::sbr) mod tests {
 
     #[test]
     fn verify_header_defaults() {
-        let mut dec = SbrBitstreamDecoder::new(false);
+        let mut dec = SbrBitstreamDecoder::new(false, NUM_TIME_SLOTS);
 
         let (buf, len) = frame1(false);
         dec.decode(&buf, len, false, SBR_RATE, None).unwrap();
@@ -1174,7 +1186,7 @@ pub(in crate::aac::sbr) mod tests {
 
     #[test]
     fn verify_reset_on_header_change() {
-        let mut dec = SbrBitstreamDecoder::new(false);
+        let mut dec = SbrBitstreamDecoder::new(false, NUM_TIME_SLOTS);
 
         let (buf, len) = frame1(false);
         dec.decode(&buf, len, false, SBR_RATE, None).unwrap().unwrap();
@@ -1263,7 +1275,7 @@ pub(in crate::aac::sbr) mod tests {
 
     #[test]
     fn verify_limiter_bands_change() {
-        let mut dec = SbrBitstreamDecoder::new(false);
+        let mut dec = SbrBitstreamDecoder::new(false, NUM_TIME_SLOTS);
 
         let (buf, len) = frame1(false);
         dec.decode(&buf, len, false, SBR_RATE, None).unwrap().unwrap();
@@ -1356,7 +1368,7 @@ pub(in crate::aac::sbr) mod tests {
     fn verify_cpe_coupled() {
         let (buf, len) = cpe_coupled_frame();
 
-        let mut dec = SbrBitstreamDecoder::new(true);
+        let mut dec = SbrBitstreamDecoder::new(true, NUM_TIME_SLOTS);
         let frame = dec.decode(&buf, len, false, SBR_RATE, None).unwrap().unwrap();
 
         let e0 = [40, 42, 40, 40, 40, 41, 40];
@@ -1451,7 +1463,7 @@ pub(in crate::aac::sbr) mod tests {
     fn verify_cpe_uncoupled_amp_res() {
         let (buf, len) = cpe_uncoupled_frame();
 
-        let mut dec = SbrBitstreamDecoder::new(true);
+        let mut dec = SbrBitstreamDecoder::new(true, NUM_TIME_SLOTS);
         let frame = dec.decode(&buf, len, false, SBR_RATE, None).unwrap().unwrap();
 
         let [ch0, ch1] = &frame.channels;
@@ -1499,7 +1511,7 @@ pub(in crate::aac::sbr) mod tests {
 
     #[test]
     fn verify_extended_data() {
-        let mut dec = SbrBitstreamDecoder::new(false);
+        let mut dec = SbrBitstreamDecoder::new(false, NUM_TIME_SLOTS);
         let (buf, len) = frame1(false);
         dec.decode(&buf, len, false, SBR_RATE, None).unwrap();
 
@@ -1521,7 +1533,7 @@ pub(in crate::aac::sbr) mod tests {
 
         // An invalid PS extension (reserved iid_mode) only invalidates the PS data: the SBR data
         // of the frame is kept.
-        let mut ps = PsDecoder::new();
+        let mut ps = PsDecoder::new(QMF_SLOTS);
         let (buf, len) = sce_frame_with_extension(|w| {
             w.put_bool(true);
             w.put(2, 4);
@@ -1566,7 +1578,7 @@ pub(in crate::aac::sbr) mod tests {
         let (header_buf, header_len) = frame1(false);
 
         let new_decoder = || {
-            let mut dec = SbrBitstreamDecoder::new(false);
+            let mut dec = SbrBitstreamDecoder::new(false, NUM_TIME_SLOTS);
             dec.decode(&header_buf, header_len, false, SBR_RATE, None).unwrap();
             dec
         };
@@ -1577,7 +1589,7 @@ pub(in crate::aac::sbr) mod tests {
 
         // A truncated payload.
         for len in [0, 1, 10, 40, header_len - 20] {
-            let mut dec = SbrBitstreamDecoder::new(false);
+            let mut dec = SbrBitstreamDecoder::new(false, NUM_TIME_SLOTS);
             assert!(dec.decode(&header_buf, len, false, SBR_RATE, None).is_err());
         }
 
@@ -1663,7 +1675,7 @@ pub(in crate::aac::sbr) mod tests {
         let mut w = BitWriter::default();
         put_header(&mut w, 7);
         w.put(0, 32);
-        let mut dec = SbrBitstreamDecoder::new(false);
+        let mut dec = SbrBitstreamDecoder::new(false, NUM_TIME_SLOTS);
         let (buf, len) = w.finish(false);
         assert!(dec.decode(&buf, len, false, SBR_RATE, None).is_ok());
         assert_eq!(dec.freq_bands().unwrap().kx, 22);
@@ -1677,12 +1689,12 @@ pub(in crate::aac::sbr) mod tests {
         w.put(0, 4);
         w.put(0, 32);
         let (buf, len) = w.finish(false);
-        let mut dec = SbrBitstreamDecoder::new(false);
+        let mut dec = SbrBitstreamDecoder::new(false, NUM_TIME_SLOTS);
         assert!(dec.decode(&buf, len, false, SBR_RATE, None).is_err());
         assert!(dec.header().is_none());
 
         // Delta coding in the time direction in the first frame.
-        let mut dec = SbrBitstreamDecoder::new(false);
+        let mut dec = SbrBitstreamDecoder::new(false, NUM_TIME_SLOTS);
         let (buf, len) = frame2();
         let mut w = BitWriter::default();
         put_header(&mut w, 0);
@@ -1756,7 +1768,10 @@ pub(in crate::aac::sbr) mod tests {
         let cpe_seeds: [(&[u8], usize, bool); 2] =
             [(&coupled_buf, coupled_len, false), (&uncoupled_buf, uncoupled_len, false)];
 
-        let mut decoders = [SbrBitstreamDecoder::new(false), SbrBitstreamDecoder::new(true)];
+        let mut decoders = [
+            SbrBitstreamDecoder::new(false, NUM_TIME_SLOTS),
+            SbrBitstreamDecoder::new(true, NUM_TIME_SLOTS),
+        ];
 
         let mut num_decoded = [0; 2];
 

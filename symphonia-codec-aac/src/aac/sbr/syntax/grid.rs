@@ -10,7 +10,7 @@
 
 use symphonia_core::errors::{Result, decode_error};
 
-use crate::aac::sbr::types::{MAX_ENVELOPES, MAX_NOISE_FLOORS, NUM_TIME_SLOTS};
+use crate::aac::sbr::types::{MAX_ENVELOPES, MAX_NOISE_FLOORS};
 
 use super::SbrBitReader;
 
@@ -79,10 +79,15 @@ fn read_rel_bord(bs: &mut SbrBitReader<'_>) -> Result<usize> {
     Ok(2 * bs.read(2)? as usize + 2)
 }
 
-/// Read sbr_grid() (Table 4.69) and calculate the time/frequency grid.
+/// Read sbr_grid() (Table 4.69) and calculate the time/frequency grid of a frame of
+/// `num_time_slots` SBR time slots (numTimeSlots, 16 or 15).
 ///
 /// `bs_amp_res` is set to false if the frame class is FIXFIX with a single envelope.
-pub fn read_grid(bs: &mut SbrBitReader<'_>, bs_amp_res: &mut bool) -> Result<SbrGrid> {
+pub fn read_grid(
+    bs: &mut SbrBitReader<'_>,
+    bs_amp_res: &mut bool,
+    num_time_slots: usize,
+) -> Result<SbrGrid> {
     let mut f = GridFields {
         frame_class: match bs.read(2)? {
             0 => FrameClass::FixFix,
@@ -168,15 +173,16 @@ pub fn read_grid(bs: &mut SbrBitReader<'_>, bs_amp_res: &mut bool) -> Result<Sbr
         }
     }
 
-    compute_grid(&f)
+    compute_grid(&f, num_time_slots)
 }
 
-/// Calculate the time/frequency grid from the data elements of sbr_grid() (4.6.18.3.3).
+/// Calculate the time/frequency grid from the data elements of sbr_grid() (4.6.18.3.3) for a frame
+/// of `num_time_slots` SBR time slots (numTimeSlots, 16 or 15).
 ///
 /// Verifies that the number of envelopes is within the limits of 4.6.18.3.6, that bs_pointer
 /// points to a valid border, and that the envelope and noise floor time borders are strictly
 /// increasing.
-pub fn compute_grid(f: &GridFields) -> Result<SbrGrid> {
+pub fn compute_grid(f: &GridFields, num_time_slots: usize) -> Result<SbrGrid> {
     let num_env = f.num_env;
 
     let max_env = match f.frame_class {
@@ -211,14 +217,14 @@ pub fn compute_grid(f: &GridFields) -> Result<SbrGrid> {
     };
 
     let abs_bord_trail = match f.frame_class {
-        FrameClass::FixFix | FrameClass::VarFix => NUM_TIME_SLOTS,
-        FrameClass::FixVar | FrameClass::VarVar => f.var_bord_1 + NUM_TIME_SLOTS,
+        FrameClass::FixFix | FrameClass::VarFix => num_time_slots,
+        FrameClass::FixVar | FrameClass::VarVar => f.var_bord_1 + num_time_slots,
     };
 
     // relBordLead(l): NINT(numTimeSlots / L_E) for FIXFIX, otherwise bs_rel_bord_0(l).
     let rel_bord_lead = |l: usize| -> i64 {
         match f.frame_class {
-            FrameClass::FixFix => ((2 * NUM_TIME_SLOTS + num_env) / (2 * num_env)) as i64,
+            FrameClass::FixFix => ((2 * num_time_slots + num_env) / (2 * num_env)) as i64,
             _ => f.rel_bord_0[l] as i64,
         }
     };
@@ -303,6 +309,7 @@ pub fn compute_grid(f: &GridFields) -> Result<SbrGrid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aac::sbr::types::{NUM_TIME_SLOTS, NUM_TIME_SLOTS_960};
 
     fn fields(class: FrameClass, num_env: usize) -> GridFields {
         GridFields { frame_class: class, num_env, ..Default::default() }
@@ -320,26 +327,26 @@ mod tests {
     #[test]
     fn verify_fixfix() {
         // L_E = 1: t_E = [0, 16], t_Q = [0, 16].
-        let g = compute_grid(&fields(FrameClass::FixFix, 1)).unwrap();
+        let g = compute_grid(&fields(FrameClass::FixFix, 1), NUM_TIME_SLOTS).unwrap();
         assert_eq!((g.num_env, &g.t_env[..2]), (1, &[0, 16][..]));
         assert_eq!((g.num_noise, &g.t_noise[..2]), (1, &[0, 16][..]));
         assert_eq!(g.l_a, None);
 
         // L_E = 2: relBordLead = NINT(16 / 2) = 8.
-        let g = compute_grid(&fields(FrameClass::FixFix, 2)).unwrap();
+        let g = compute_grid(&fields(FrameClass::FixFix, 2), NUM_TIME_SLOTS).unwrap();
         assert_eq!(g.t_env[..3], [0, 8, 16]);
         assert_eq!((g.num_noise, &g.t_noise[..3]), (2, &[0, 8, 16][..]));
 
         // L_E = 4: relBordLead = 4, middleBorder = L_E / 2 = 2.
-        let g = compute_grid(&fields(FrameClass::FixFix, 4)).unwrap();
+        let g = compute_grid(&fields(FrameClass::FixFix, 4), NUM_TIME_SLOTS).unwrap();
         assert_eq!(g.t_env[..5], [0, 4, 8, 12, 16]);
         assert_eq!(g.t_noise[..3], [0, 8, 16]);
         assert_eq!(g.l_a, None);
 
         // L_E <= 4 for FIXFIX.
-        assert!(compute_grid(&fields(FrameClass::FixFix, 8)).is_err());
-        assert!(compute_grid(&fields(FrameClass::FixFix, 5)).is_err());
-        assert!(compute_grid(&fields(FrameClass::FixFix, 0)).is_err());
+        assert!(compute_grid(&fields(FrameClass::FixFix, 8), NUM_TIME_SLOTS).is_err());
+        assert!(compute_grid(&fields(FrameClass::FixFix, 5), NUM_TIME_SLOTS).is_err());
+        assert!(compute_grid(&fields(FrameClass::FixFix, 0), NUM_TIME_SLOTS).is_err());
     }
 
     #[test]
@@ -351,7 +358,7 @@ mod tests {
         f.num_rel_1 = 2;
         f.rel_bord_1 = [4, 6, 0];
         f.pointer = 2;
-        let g = compute_grid(&f).unwrap();
+        let g = compute_grid(&f, NUM_TIME_SLOTS).unwrap();
         assert_eq!(g.t_env[..4], [0, 8, 14, 18]);
         // middleBorder = L_E + 1 - bs_pointer = 2, l_A = 2.
         assert_eq!(g.t_noise[..3], [0, 14, 18]);
@@ -359,29 +366,29 @@ mod tests {
 
         // bs_pointer = 0: middleBorder = L_E - 1 = 2, l_A = -1.
         f.pointer = 0;
-        let g = compute_grid(&f).unwrap();
+        let g = compute_grid(&f, NUM_TIME_SLOTS).unwrap();
         assert_eq!(g.t_noise[..3], [0, 14, 18]);
         assert_eq!(g.l_a, None);
 
         // bs_pointer = 1: middleBorder = L_E - 1, l_A = L_E + 1 - 1 = 3.
         f.pointer = 1;
-        assert_eq!(compute_grid(&f).unwrap().l_a, Some(3));
+        assert_eq!(compute_grid(&f, NUM_TIME_SLOTS).unwrap().l_a, Some(3));
 
         // bs_pointer = 3: middleBorder = 1, l_A = 1.
         f.pointer = 3;
-        let g = compute_grid(&f).unwrap();
+        let g = compute_grid(&f, NUM_TIME_SLOTS).unwrap();
         assert_eq!(g.t_noise[..3], [0, 8, 18]);
         assert_eq!(g.l_a, Some(1));
 
         // bs_pointer > L_E points outside of the frame.
         f.pointer = 4;
-        assert!(compute_grid(&f).is_err());
+        assert!(compute_grid(&f, NUM_TIME_SLOTS).is_err());
 
         // A single envelope: t_E = [0, 16 + bs_var_bord_1].
         let mut f = fields(FrameClass::FixVar, 1);
         f.var_bord_1 = 3;
         f.pointer = 1;
-        let g = compute_grid(&f).unwrap();
+        let g = compute_grid(&f, NUM_TIME_SLOTS).unwrap();
         assert_eq!(g.t_env[..2], [0, 19]);
         assert_eq!((g.num_noise, &g.t_noise[..2]), (1, &[0, 19][..]));
         assert_eq!(g.l_a, Some(1));
@@ -395,7 +402,7 @@ mod tests {
         f.num_rel_0 = 2;
         f.rel_bord_0 = [4, 2, 0];
         f.pointer = 3;
-        let g = compute_grid(&f).unwrap();
+        let g = compute_grid(&f, NUM_TIME_SLOTS).unwrap();
         assert_eq!(g.t_env[..4], [1, 5, 7, 16]);
         // middleBorder = bs_pointer - 1 = 2, l_A = bs_pointer - 1 = 2.
         assert_eq!(g.t_noise[..3], [1, 7, 16]);
@@ -403,26 +410,26 @@ mod tests {
 
         // bs_pointer = 0: middleBorder = 1, l_A = -1.
         f.pointer = 0;
-        let g = compute_grid(&f).unwrap();
+        let g = compute_grid(&f, NUM_TIME_SLOTS).unwrap();
         assert_eq!(g.t_noise[..3], [1, 5, 16]);
         assert_eq!(g.l_a, None);
 
         // bs_pointer = 1: middleBorder = L_E - 1 = 2, l_A = -1.
         f.pointer = 1;
-        let g = compute_grid(&f).unwrap();
+        let g = compute_grid(&f, NUM_TIME_SLOTS).unwrap();
         assert_eq!(g.t_noise[..3], [1, 7, 16]);
         assert_eq!(g.l_a, None);
 
         // bs_pointer > L_E.
         f.pointer = 4;
-        assert!(compute_grid(&f).is_err());
+        assert!(compute_grid(&f, NUM_TIME_SLOTS).is_err());
 
         // Borders beyond the end of the frame: 3 + 8 + 8 > 16.
         let mut f = fields(FrameClass::VarFix, 3);
         f.var_bord_0 = 3;
         f.num_rel_0 = 2;
         f.rel_bord_0 = [8, 8, 0];
-        assert!(compute_grid(&f).is_err());
+        assert!(compute_grid(&f, NUM_TIME_SLOTS).is_err());
     }
 
     #[test]
@@ -437,7 +444,7 @@ mod tests {
         f.rel_bord_0 = [4, 0, 0];
         f.rel_bord_1 = [2, 6, 0];
         f.pointer = 1;
-        let g = compute_grid(&f).unwrap();
+        let g = compute_grid(&f, NUM_TIME_SLOTS).unwrap();
         assert_eq!(g.t_env[..5], [2, 6, 9, 15, 17]);
         // bs_pointer = 1: middleBorder = L_E - 1 = 3, l_A = L_E + 1 - 1 = 4.
         assert_eq!(g.t_noise[..3], [2, 15, 17]);
@@ -445,18 +452,18 @@ mod tests {
 
         // bs_pointer = 4: middleBorder = l_A = 1.
         f.pointer = 4;
-        let g = compute_grid(&f).unwrap();
+        let g = compute_grid(&f, NUM_TIME_SLOTS).unwrap();
         assert_eq!(g.t_noise[..3], [2, 6, 17]);
         assert_eq!(g.l_a, Some(1));
 
         // bs_pointer = 5 > L_E.
         f.pointer = 5;
-        assert!(compute_grid(&f).is_err());
+        assert!(compute_grid(&f, NUM_TIME_SLOTS).is_err());
 
         // Overlapping borders: t_E(1) = 2 + 8 = 10 > t_E(2) = 17 - 8 = 9.
         f.pointer = 0;
         f.rel_bord_0 = [8, 0, 0];
-        assert!(compute_grid(&f).is_err());
+        assert!(compute_grid(&f, NUM_TIME_SLOTS).is_err());
 
         // Five envelopes: n_RelLead = 3, n_RelTrail = 1.
         let mut f = fields(FrameClass::VarVar, 5);
@@ -464,7 +471,7 @@ mod tests {
         f.num_rel_1 = 1;
         f.rel_bord_0 = [2, 2, 2];
         f.rel_bord_1 = [4, 0, 0];
-        let g = compute_grid(&f).unwrap();
+        let g = compute_grid(&f, NUM_TIME_SLOTS).unwrap();
         assert_eq!(g.t_env[..6], [0, 2, 4, 6, 12, 16]);
         assert_eq!(g.t_noise[..3], [0, 12, 16]);
 
@@ -472,6 +479,61 @@ mod tests {
         let mut f = fields(FrameClass::VarVar, 6);
         f.num_rel_0 = 3;
         f.num_rel_1 = 2;
-        assert!(compute_grid(&f).is_err());
+        assert!(compute_grid(&f, NUM_TIME_SLOTS).is_err());
+    }
+
+    #[test]
+    fn verify_grid_960() {
+        // For 960-sample frames, numTimeSlots = 15.
+        let n = NUM_TIME_SLOTS_960;
+
+        // FIXFIX: relBordLead = NINT(15 / L_E), t_E(L_E) = 15.
+        let g = compute_grid(&fields(FrameClass::FixFix, 1), n).unwrap();
+        assert_eq!(g.t_env[..2], [0, 15]);
+        assert_eq!(g.t_noise[..2], [0, 15]);
+
+        let g = compute_grid(&fields(FrameClass::FixFix, 2), n).unwrap();
+        assert_eq!(g.t_env[..3], [0, 8, 15]);
+        assert_eq!(g.t_noise[..3], [0, 8, 15]);
+
+        let g = compute_grid(&fields(FrameClass::FixFix, 4), n).unwrap();
+        assert_eq!(g.t_env[..5], [0, 4, 8, 12, 15]);
+        assert_eq!(g.t_noise[..3], [0, 8, 15]);
+
+        // FIXVAR: absBordTrail = bs_var_bord_1 + 15, up to 18.
+        let mut f = fields(FrameClass::FixVar, 2);
+        f.var_bord_1 = 3;
+        f.num_rel_1 = 1;
+        f.rel_bord_1 = [6, 0, 0];
+        let g = compute_grid(&f, n).unwrap();
+        assert_eq!(g.t_env[..3], [0, 12, 18]);
+
+        // VARFIX: absBordLead = bs_var_bord_0, absBordTrail = 15.
+        let mut f = fields(FrameClass::VarFix, 2);
+        f.var_bord_0 = 1;
+        f.num_rel_0 = 1;
+        f.rel_bord_0 = [6, 0, 0];
+        let g = compute_grid(&f, n).unwrap();
+        assert_eq!(g.t_env[..3], [1, 7, 15]);
+
+        // VARVAR.
+        let mut f = fields(FrameClass::VarVar, 3);
+        f.var_bord_0 = 2;
+        f.var_bord_1 = 1;
+        f.num_rel_0 = 1;
+        f.num_rel_1 = 1;
+        f.rel_bord_0 = [4, 0, 0];
+        f.rel_bord_1 = [6, 0, 0];
+        let g = compute_grid(&f, n).unwrap();
+        assert_eq!(g.t_env[..4], [2, 6, 10, 16]);
+
+        // Relative borders that are valid for 16 time slots can overlap the trailing border for
+        // 15 time slots: t_E = [3, 7, 11, 15, 16] or [3, 7, 11, 15, 15].
+        let mut f = fields(FrameClass::VarFix, 4);
+        f.var_bord_0 = 3;
+        f.num_rel_0 = 3;
+        f.rel_bord_0 = [4, 4, 4];
+        assert_eq!(compute_grid(&f, NUM_TIME_SLOTS).unwrap().t_env[..5], [3, 7, 11, 15, 16]);
+        assert!(compute_grid(&f, n).is_err());
     }
 }

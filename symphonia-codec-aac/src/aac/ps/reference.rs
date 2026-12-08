@@ -253,7 +253,7 @@ pub(super) struct ReferencePs {
 impl ReferencePs {
     pub fn new() -> Self {
         ReferencePs {
-            dec: PsDecoder::new(),
+            dec: PsDecoder::new(NUM_QMF_SLOTS),
             decorrelator: ReferenceDecorrelator::new(),
             history: [[Complex::new(0.0, 0.0); HYBRID_FILTER_DELAY]; MAX_SPLIT_QMF_BANDS],
         }

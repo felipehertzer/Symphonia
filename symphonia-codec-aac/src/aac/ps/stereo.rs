@@ -191,10 +191,13 @@ pub(super) struct StereoState {
     num_pos: usize,
     /// True until the first stereo frame after a reset or flush was processed.
     first_frame: bool,
+    /// numQMFSlots, the number of QMF slots of a frame: 32, or 30 for 960-sample AAC frames.
+    num_slots: usize,
 }
 
 impl StereoState {
-    pub fn new() -> Self {
+    /// Create the stereo processing state for frames of `num_slots` QMF slots.
+    pub fn new(num_slots: usize) -> Self {
         StereoState {
             config: StereoBands::Bands20,
             // H(k, n_-1) is initialized to zero for the first stereo frame (8.6.4.6.4).
@@ -206,11 +209,12 @@ impl StereoState {
             h_env: [[ZERO; MAX_NR_PAR_BANDS]; MAX_NUM_ENV],
             num_pos: 0,
             first_frame: true,
+            num_slots: num_slots.clamp(1, NUM_QMF_SLOTS),
         }
     }
 
     pub fn reset(&mut self) {
-        *self = StereoState::new();
+        *self = StereoState::new(self.num_slots);
     }
 
     /// The stereo band configuration of the previous frame.
@@ -321,7 +325,7 @@ impl StereoState {
             else {
                 // Some parameters changed to their default value, or the parameters to hold were
                 // not applied in the previous frame: apply them at the end of this frame.
-                self.positions[0] = NUM_QMF_SLOTS - 1;
+                self.positions[0] = self.num_slots - 1;
                 self.h_env[0] = self.compute_coeffs(&key);
                 self.num_pos = 1;
                 self.last_key = Some(key);
@@ -332,7 +336,7 @@ impl StereoState {
         let num_env = frame.num_env.min(MAX_NUM_ENV);
         for e in 0..num_env {
             let key = HoldKey { params: frame.params[e], use_rb, enable_ipdopd };
-            self.positions[e] = frame.border_position[e].min(NUM_QMF_SLOTS - 1);
+            self.positions[e] = frame.border_position[e].min(self.num_slots - 1);
             self.h_env[e] = self.compute_coeffs(&key);
             self.last_key = Some(key);
         }
@@ -375,7 +379,7 @@ impl StereoState {
         let mut n_from = 0;
 
         for (&n_e, to) in self.positions.iter().zip(&self.h_env).take(self.num_pos) {
-            let n_to = n_e.min(NUM_QMF_SLOTS - 1) + 1;
+            let n_to = n_e.min(self.num_slots - 1) + 1;
 
             if n < n_to {
                 let span = n_to.saturating_sub(n_from);
@@ -645,7 +649,7 @@ mod tests {
 
         for (i, positions) in position_sets.iter().enumerate() {
             for config in [StereoBands::Bands20, StereoBands::Bands34] {
-                let mut state = StereoState::new();
+                let mut state = StereoState::new(NUM_QMF_SLOTS);
                 state.config = config;
                 state.h_prev = coeffs(i as f32);
                 for (e, &n_e) in positions.iter().enumerate() {

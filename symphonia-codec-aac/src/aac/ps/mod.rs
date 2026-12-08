@@ -43,7 +43,9 @@ use decorrelation::{Decorrelator, TransientGains};
 use hybrid::HybridAnalysis;
 use stereo::{MixCoeffs, StereoState};
 use syntax::{PsFrame, PsSyntaxState};
-use tables::{MAX_NR_BANDS, MAX_NR_PAR_BANDS, MAX_NUM_SUB_QMF_BANDS, NUM_QMF_SLOTS};
+use tables::{
+    HYBRID_FILTER_DELAY, MAX_NR_BANDS, MAX_NR_PAR_BANDS, MAX_NUM_SUB_QMF_BANDS, NUM_QMF_SLOTS,
+};
 
 /// Work buffers of the signal processing, allocated once.
 struct WorkBuffers {
@@ -74,25 +76,32 @@ pub struct PsDecoder {
     stereo: StereoState,
     /// True if the previous frame was processed by the PS tool (rather than output as mono).
     prev_frame_processed: bool,
+    /// numQMFSlots, the number of QMF slots of a frame: 32, or 30 for 960-sample AAC frames.
+    num_slots: usize,
     work: Box<WorkBuffers>,
 }
 
 impl Default for PsDecoder {
     fn default() -> Self {
-        Self::new()
+        Self::new(NUM_QMF_SLOTS)
     }
 }
 
 impl PsDecoder {
-    pub fn new() -> Self {
+    /// Create a PS decoder for frames of `num_slots` QMF slots (numQMFSlots): 32 for 1024-sample
+    /// AAC frames, or 30 for 960-sample frames. Values above 32 are clamped.
+    pub fn new(num_slots: usize) -> Self {
+        let num_slots = num_slots.clamp(HYBRID_FILTER_DELAY, NUM_QMF_SLOTS);
+
         PsDecoder {
             syntax: PsSyntaxState::DEFAULT,
             frame: PsFrame::DEFAULT,
             frame_valid: false,
             hybrid: HybridAnalysis::new(),
             decorrelator: Decorrelator::new(),
-            stereo: StereoState::new(),
+            stereo: StereoState::new(num_slots),
             prev_frame_processed: false,
+            num_slots,
             work: Box::new(WorkBuffers {
                 sub: [[Complex::new(0.0, 0.0); MAX_NUM_SUB_QMF_BANDS]; NUM_QMF_SLOTS],
                 d: [Complex::new(0.0, 0.0); MAX_NR_BANDS],
@@ -144,7 +153,9 @@ impl PsDecoder {
         bs: &mut B,
         num_bits_left: usize,
     ) -> Result<usize> {
-        match syntax::read_ps_data(&mut self.syntax, bs, num_bits_left, &mut self.frame) {
+        let num_slots = self.num_slots;
+        match syntax::read_ps_data(&mut self.syntax, bs, num_bits_left, num_slots, &mut self.frame)
+        {
             Ok(num_bits) => {
                 self.frame_valid = true;
                 Ok(num_bits)
@@ -158,9 +169,10 @@ impl PsDecoder {
 
     /// Process one stereo frame (Annex 8.A.3).
     ///
-    /// `input` is the matrix X_input. `ps_data_present` is true if ps_data() was read for this
-    /// frame. `kx_plus_m` is k_x + M of the current SBR frequency band tables. The left and right
-    /// 64-band QMF matrices are written to `left` and `right`.
+    /// `input` is the matrix X_input of numQMFSlots QMF slots and the look-ahead (see
+    /// [`QmfFrame`]). `ps_data_present` is true if ps_data() was read for this frame. `kx_plus_m`
+    /// is k_x + M of the current SBR frequency band tables. The left and right 64-band QMF
+    /// matrices are written to the first numQMFSlots rows of `left` and `right`.
     ///
     /// If the stereo parameters cannot be decoded correctly (8.6.5.1), e.g., before the first
     /// complete ps_data() element or after an invalid one, both outputs are the monaural input
@@ -206,13 +218,14 @@ impl PsDecoder {
         self.decorrelator.reset_bands(k_max);
 
         let work = &mut *self.work;
+        let num_slots = self.num_slots;
 
         // Hybrid analysis (8.6.4.3) of the split QMF subbands.
-        self.hybrid.analyze(config, input, &mut work.sub);
-        self.hybrid.update_history(input);
+        self.hybrid.analyze(config, input, &mut work.sub, num_slots);
+        self.hybrid.update_history(input, num_slots);
 
         // Transient detection (8.6.4.5.3).
-        self.decorrelator.transient_gains(config, &work.sub, input, &mut work.gain);
+        self.decorrelator.transient_gains(config, &work.sub, input, &mut work.gain, num_slots);
 
         // The mixing coefficients at the parameter positions (8.6.4.6).
         self.stereo.prepare(&self.frame);
@@ -220,7 +233,7 @@ impl PsDecoder {
 
         let slots = work.sub.iter().zip(input.iter()).zip(left.iter_mut().zip(right.iter_mut()));
 
-        for (n, ((sub, x), (l, r))) in slots.enumerate() {
+        for (n, ((sub, x), (l, r))) in slots.take(num_slots).enumerate() {
             // De-correlation (8.6.4.5.2).
             let s = self.decorrelator.process_slot(config, sub, x, &mut work.d);
 
@@ -242,11 +255,13 @@ impl PsDecoder {
 
     /// Output the monaural input in both channels.
     fn process_mono(&mut self, input: &QmfFrame, left: &mut QmfSlots, right: &mut QmfSlots) {
-        for ((l, r), x) in left.iter_mut().zip(right.iter_mut()).zip(input.iter()) {
+        let num_slots = self.num_slots;
+        let rows = left.iter_mut().zip(right.iter_mut()).zip(input.iter()).take(num_slots);
+        for ((l, r), x) in rows {
             *l = *x;
             *r = *x;
         }
-        self.hybrid.update_history(input);
+        self.hybrid.update_history(input, num_slots);
         self.stereo.set_mono();
         self.prev_frame_processed = false;
     }
@@ -431,7 +446,7 @@ mod tests {
         let mut rng = Lcg(3);
         for (iid_mode, icc_mode, ipdopd) in cases {
             let frames = random_frames(&mut rng, 5, 40);
-            let mut dec = PsDecoder::new();
+            let mut dec = PsDecoder::new(NUM_QMF_SLOTS);
             let mut left = ZERO_SLOTS;
             let mut right = ZERO_SLOTS;
 
@@ -463,13 +478,89 @@ mod tests {
         }
     }
 
+    /// Split a continuous QMF signal into frames of `n` QMF slots with the look-ahead of Annex
+    /// 8.A.3.
+    fn frames_of(signal: &[[Complex<f32>; QMF_BANDS]], n: usize) -> Vec<QmfFrame> {
+        let num_frames = (signal.len() - PS_LOOKAHEAD) / n;
+        (0..num_frames)
+            .map(|f| {
+                let mut frame = ZERO_FRAME;
+                for (l, row) in frame.iter_mut().enumerate().take(n + PS_LOOKAHEAD) {
+                    for (k, x) in row.iter_mut().enumerate() {
+                        if l < n || k < PS_LOOKAHEAD_BANDS {
+                            *x = signal[f * n + l][k];
+                        }
+                    }
+                }
+                frame
+            })
+            .collect()
+    }
+
+    #[test]
+    fn verify_960_frames() {
+        // With constant stereo parameters, the PS tool processes the QMF slots of a frame one
+        // after the other: once the parameters are fully applied, the output for frames of 30 QMF
+        // slots (960-sample AAC frames) equals the output for frames of 32 QMF slots.
+        let mut rng = Lcg(17);
+        let num_bands = 40;
+        let signal: Vec<[Complex<f32>; QMF_BANDS]> = (0..15 * 32 + PS_LOOKAHEAD)
+            .map(|_| {
+                std::array::from_fn(|k| {
+                    if k < num_bands {
+                        Complex::new(rng.next_f32(), rng.next_f32())
+                    }
+                    else {
+                        Complex::new(0.0, 0.0)
+                    }
+                })
+            })
+            .collect();
+
+        // 20 and 34 stereo bands.
+        for (iid_mode, icc_mode) in [(1, 1), (2, 2)] {
+            let mut outputs = Vec::new();
+            for n in [32, 30] {
+                let mut dec = PsDecoder::new(n);
+                let mut out = Vec::new();
+                for (f, frame) in frames_of(&signal, n).iter().enumerate() {
+                    let w = if f == 0 {
+                        ps_data(iid_mode, 3, icc_mode, 2, None)
+                    }
+                    else {
+                        ps_data_without_header(iid_mode, 0, icc_mode, 0, true)
+                    };
+                    read(&mut dec, &w).expect("valid ps_data");
+                    let mut left = ZERO_SLOTS;
+                    let mut right = ZERO_SLOTS;
+                    dec.process(frame, true, num_bands, &mut left, &mut right);
+                    out.extend(left[..n].iter().copied().zip(right[..n].iter().copied()));
+                }
+                outputs.push(out);
+            }
+
+            let (a, b) = (&outputs[0], &outputs[1]);
+            assert_eq!(a.len(), 15 * 32);
+            assert_eq!(b.len(), 16 * 30);
+
+            // The first frame interpolates from H(k, n_-1) = 0 over the first 32 or 30 slots.
+            for ((l_a, r_a), (l_b, r_b)) in a.iter().zip(b).skip(32) {
+                assert!(max_diff(&[*l_a], &[*l_b]) < 1e-4, "{iid_mode}");
+                assert!(max_diff(&[*r_a], &[*r_b]) < 1e-4, "{iid_mode}");
+            }
+
+            // The output is stereo.
+            assert!(max_diff(&[b[100].0], &[b[100].1]) > 1e-2);
+        }
+    }
+
     #[test]
     fn verify_first_stereo_frame_fades_in() {
         // H(k, n_-1) is zero for the first stereo frame (8.6.4.6.4), and applies to the last slot
         // of the previous frame (8.6.4.4).
         let mut rng = Lcg(5);
         let frames = random_frames(&mut rng, 1, 64);
-        let mut dec = PsDecoder::new();
+        let mut dec = PsDecoder::new(NUM_QMF_SLOTS);
         let mut left = ZERO_SLOTS;
         let mut right = ZERO_SLOTS;
         let w = ps_data(0, 0, 0, 0, None);
@@ -484,7 +575,7 @@ mod tests {
         let mut rng = Lcg(11);
         for (iid, icc_mode) in [(15, 0), (-15, 0), (15, 3), (-15, 3)] {
             let frames = random_frames(&mut rng, 4, 48);
-            let mut dec = PsDecoder::new();
+            let mut dec = PsDecoder::new(NUM_QMF_SLOTS);
             let mut left = ZERO_SLOTS;
             let mut right = ZERO_SLOTS;
             dec.process(&frames[0], false, 48, &mut left, &mut right);
@@ -511,7 +602,7 @@ mod tests {
     fn verify_34_band_configuration() {
         let mut rng = Lcg(13);
         let frames = random_frames(&mut rng, 6, 50);
-        let mut dec = PsDecoder::new();
+        let mut dec = PsDecoder::new(NUM_QMF_SLOTS);
         let mut left = ZERO_SLOTS;
         let mut right = ZERO_SLOTS;
         for (f, frame) in frames.iter().enumerate() {
@@ -557,7 +648,7 @@ mod tests {
             for row in frames[2].iter_mut() {
                 row[20..].fill(Complex::new(0.0, 0.0));
             }
-            let mut dec = PsDecoder::new();
+            let mut dec = PsDecoder::new(NUM_QMF_SLOTS);
             let mut left = ZERO_SLOTS;
             let mut right = ZERO_SLOTS;
             for (f, frame) in frames.iter().enumerate() {
@@ -590,7 +681,7 @@ mod tests {
             for row in frames[1][NUM_QMF_SLOTS - 6..].iter_mut() {
                 row.fill(Complex::new(0.0, 0.0));
             }
-            let mut dec = PsDecoder::new();
+            let mut dec = PsDecoder::new(NUM_QMF_SLOTS);
             let mut left = ZERO_SLOTS;
             let mut right = ZERO_SLOTS;
             for (f, frame) in frames.iter().enumerate() {
@@ -626,7 +717,7 @@ mod tests {
     fn verify_unsynchronized_output_is_mono() {
         let mut rng = Lcg(23);
         let frames = random_frames(&mut rng, 3, 64);
-        let mut dec = PsDecoder::new();
+        let mut dec = PsDecoder::new(NUM_QMF_SLOTS);
         let mut left = ZERO_SLOTS;
         let mut right = ZERO_SLOTS;
 
@@ -668,8 +759,8 @@ mod tests {
 
         // Both decoders receive the same stereo frame. In the following frames, one receives
         // ps_data() without parameter positions, and the other receives no ps_data() at all.
-        let mut explicit = PsDecoder::new();
-        let mut missing = PsDecoder::new();
+        let mut explicit = PsDecoder::new(NUM_QMF_SLOTS);
+        let mut missing = PsDecoder::new(NUM_QMF_SLOTS);
         let (mut l0, mut r0) = (ZERO_SLOTS, ZERO_SLOTS);
         let (mut l1, mut r1) = (ZERO_SLOTS, ZERO_SLOTS);
 
@@ -701,7 +792,7 @@ mod tests {
     fn verify_flush_resumes_with_frequency_differential_frame() {
         let mut rng = Lcg(31);
         let frames = random_frames(&mut rng, 6, 64);
-        let mut dec = PsDecoder::new();
+        let mut dec = PsDecoder::new(NUM_QMF_SLOTS);
         let mut left = ZERO_SLOTS;
         let mut right = ZERO_SLOTS;
 
@@ -752,7 +843,7 @@ mod tests {
     fn verify_flush_time_differential_frames_stay_mono() {
         let mut rng = Lcg(37);
         let frames = random_frames(&mut rng, 5, 64);
-        let mut dec = PsDecoder::new();
+        let mut dec = PsDecoder::new(NUM_QMF_SLOTS);
         let mut left = ZERO_SLOTS;
         let mut right = ZERO_SLOTS;
 
@@ -781,8 +872,8 @@ mod tests {
     fn verify_flush_without_header_is_reset() {
         let mut rng = Lcg(41);
         let frames = random_frames(&mut rng, 6, 64);
-        let mut flushed = PsDecoder::new();
-        let mut reset = PsDecoder::new();
+        let mut flushed = PsDecoder::new(NUM_QMF_SLOTS);
+        let mut reset = PsDecoder::new(NUM_QMF_SLOTS);
         let mut left_a = ZERO_SLOTS;
         let mut right_a = ZERO_SLOTS;
         let mut left_b = ZERO_SLOTS;
@@ -831,7 +922,7 @@ mod tests {
         // and a flush.
         let mut rng = Lcg(47);
         let frames = random_frames(&mut rng, 16, 64);
-        let mut dec = PsDecoder::new();
+        let mut dec = PsDecoder::new(NUM_QMF_SLOTS);
         let mut reference = reference::ReferencePs::new();
         let mut out = [ZERO_SLOTS; 4];
         let mut num_processed = 0;
@@ -880,7 +971,7 @@ mod tests {
     fn verify_random_bitstreams_never_panic() {
         let mut rng = Lcg(29);
         let frames = random_frames(&mut rng, 2, 64);
-        let mut dec = PsDecoder::new();
+        let mut dec = PsDecoder::new(NUM_QMF_SLOTS);
         let mut left = ZERO_SLOTS;
         let mut right = ZERO_SLOTS;
         let mut num_ok = 0;

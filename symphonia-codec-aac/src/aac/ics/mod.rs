@@ -359,6 +359,12 @@ impl Ics {
         Ok(())
     }
 
+    /// The number of spectral coefficients of each short window, 128 or 120.
+    #[inline(always)]
+    pub fn short_window_len(&self) -> usize {
+        self.sbinfo.short_window_len()
+    }
+
     #[inline(always)]
     pub fn get_bands(&self) -> &'static [usize] {
         if self.info.long_win { self.sbinfo.long_bands } else { self.sbinfo.short_bands }
@@ -369,6 +375,7 @@ impl Ics {
         self.coeffs.fill(0.0);
 
         let bands = self.get_bands();
+        let short_len = self.sbinfo.short_window_len();
 
         for g in 0..self.info.window_groups {
             let cur_w = self.info.get_group_start(g);
@@ -381,7 +388,7 @@ impl Ics {
                 let scale = self.scales[g][sfb];
 
                 for w in cur_w..next_w {
-                    let dst = &mut self.coeffs[start + w * 128..end + w * 128];
+                    let dst = &mut self.coeffs[start + w * short_len..end + w * short_len];
 
                     // Derived from ISO/IEC-14496-3 Table 4.151.
                     match cb_idx {
@@ -457,7 +464,13 @@ impl Ics {
         }
 
         if let Some(tns) = &self.tns {
-            tns.synth(&self.info, bands, rate_idx, &mut self.coeffs);
+            tns.synth(
+                &self.info,
+                bands,
+                rate_idx,
+                self.sbinfo.short_window_len(),
+                &mut self.coeffs,
+            );
         }
 
         dsp.synth(

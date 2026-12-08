@@ -14,16 +14,23 @@ use crate::aac::sbr::hfadj::{HfAdjuster, MAX_TIME_BORDER, Y_SLOTS, YMatrix};
 use crate::aac::sbr::hfgen::{HfGenerator, X_SLOTS, XHigh, XLow};
 use crate::aac::sbr::qmf::QmfAnalysis;
 use crate::aac::sbr::types::{
-    FreqBandTables, MAX_ENVELOPES, MAX_NOISE_BANDS, MAX_NOISE_FLOORS, MAX_PATCHES, PS_LOOKAHEAD,
-    PS_LOOKAHEAD_BANDS, QMF_ANALYSIS_BANDS, QMF_BANDS, QMF_SLOTS, QmfFrame, RATE, SbrChannelFrame,
-    SbrHeader, T_HF_ADJ, T_HF_GEN,
+    FreqBandTables, MAX_ENVELOPES, MAX_NOISE_BANDS, MAX_NOISE_FLOORS, MAX_PATCHES, NUM_TIME_SLOTS,
+    PS_LOOKAHEAD, PS_LOOKAHEAD_BANDS, QMF_ANALYSIS_BANDS, QMF_BANDS, QMF_SLOTS, QmfFrame, RATE,
+    SbrChannelFrame, SbrHeader, T_HF_ADJ, T_HF_GEN,
 };
 
 const ZERO: Complex<f32> = Complex { re: 0.0, im: 0.0 };
 
 /// The maximum number of QMF subsamples by which the SBR envelopes of a frame may extend into the
-/// next frame, l_Temp <= RATE * (MAX_TIME_BORDER - numTimeSlots).
+/// next frame, l_Temp <= RATE * (MAX_TIME_BORDER - numTimeSlots). It is the same for 960-sample
+/// frames.
 const MAX_OVERLAP: usize = Y_SLOTS - QMF_SLOTS;
+
+/// The maximum SBR envelope time border, t_E(L_E) <= numTimeSlots + 3, for frames of
+/// `num_slots` QMF subsamples.
+fn max_time_border(num_slots: usize) -> usize {
+    num_slots / RATE + (MAX_TIME_BORDER - NUM_TIME_SLOTS)
+}
 
 /// The SBR signal processing state of one audio channel.
 pub struct SbrChannelProcessor {
@@ -52,16 +59,22 @@ pub struct SbrChannelProcessor {
     hf_gen: HfGenerator,
     /// The HF adjuster (4.6.18.7).
     hf_adj: HfAdjuster,
+    /// The number of QMF subsamples per frame, numTimeSlots * RATE: 32, or 30 for 960-sample
+    /// frames.
+    num_slots: usize,
 }
 
 impl Default for SbrChannelProcessor {
     fn default() -> Self {
-        Self::new()
+        Self::new(QMF_SLOTS)
     }
 }
 
 impl SbrChannelProcessor {
-    pub fn new() -> Self {
+    /// Create the SBR signal processing of a channel with frames of `num_slots` QMF subsamples,
+    /// numTimeSlots * RATE: 32 for 1024-sample AAC frames, or 30 for 960-sample frames. Values
+    /// above 32 are clamped.
+    pub fn new(num_slots: usize) -> Self {
         SbrChannelProcessor {
             analysis: QmfAnalysis::new(),
             w_prev: [[ZERO; QMF_ANALYSIS_BANDS]; T_HF_GEN],
@@ -75,6 +88,7 @@ impl SbrChannelProcessor {
             m_prev: 0,
             hf_gen: HfGenerator::new(),
             hf_adj: HfAdjuster::new(),
+            num_slots: num_slots.min(QMF_SLOTS),
         }
     }
 
@@ -91,8 +105,9 @@ impl SbrChannelProcessor {
 
     /// Process one frame of one channel.
     ///
-    /// `core` holds the 1024 time-domain samples of the AAC core decoder. If `header`, `bands`, and
-    /// `frame` are all provided, HF generation and HF adjustment are performed. Otherwise, or if the
+    /// `core` holds the time-domain samples of the AAC core decoder, 32 per QMF subsample of the
+    /// frame (1024, or 960 for 960-sample frames). If `header`, `bands`, and `frame` are all
+    /// provided, HF generation and HF adjustment are performed. Otherwise, or if the
     /// SBR data is invalid, X contains only the low band. `reset` is the value of `SbrFrame::reset`
     /// for this frame. The result is written to `out` as documented by [`QmfFrame`].
     pub fn process(
@@ -104,8 +119,13 @@ impl SbrChannelProcessor {
         reset: bool,
         out: &mut QmfFrame,
     ) {
+        // numTimeSlots * RATE.
+        let n = self.num_slots;
+
         let sbr = match (header, bands, frame) {
-            (Some(header), Some(bands), Some(frame)) if validate_sbr_data(header, bands, frame) => {
+            (Some(header), Some(bands), Some(frame))
+                if validate_sbr_data(header, bands, frame, n) =>
+            {
                 Some((header, bands, frame))
             }
             _ => None,
@@ -126,16 +146,16 @@ impl SbrChannelProcessor {
         }
 
         // The remaining numTimeSlots * RATE subsamples are the analysis of the current frame, W.
-        for (l, x_low) in self.x_low[T_HF_GEN..].iter_mut().enumerate() {
+        for (l, x_low) in self.x_low[T_HF_GEN..T_HF_GEN + n].iter_mut().enumerate() {
             let start = (QMF_ANALYSIS_BANDS * l).min(core.len());
             let end = (QMF_ANALYSIS_BANDS * (l + 1)).min(core.len());
             self.analysis.analyze(&core[start..end], x_low);
         }
 
         // Save W for the next frame before removing the subbands at and above k_x.
-        self.w_prev.copy_from_slice(&self.x_low[QMF_SLOTS..]);
+        self.w_prev.copy_from_slice(&self.x_low[n..n + T_HF_GEN]);
 
-        for x_low in self.x_low[T_HF_GEN..].iter_mut() {
+        for x_low in self.x_low[T_HF_GEN..T_HF_GEN + n].iter_mut() {
             x_low[kx..].fill(ZERO);
         }
 
@@ -155,7 +175,7 @@ impl SbrChannelProcessor {
 
             self.hf_gen.update_chirp_factors(&frame.invf_mode[..num_noise_bands]);
             self.hf_gen.generate(
-                &self.x_low,
+                &self.x_low[..n + T_HF_GEN],
                 bands.kx,
                 &bands.patches,
                 &bands.f_table_noise,
@@ -177,7 +197,7 @@ impl SbrChannelProcessor {
             None => (0, 0),
         };
 
-        for (l, x) in out[..QMF_SLOTS].iter_mut().enumerate() {
+        for (l, x) in out[..n].iter_mut().enumerate() {
             let (kx, m, y) = if l < l_temp {
                 (self.kx_prev, self.m_prev, &self.y_prev[l])
             }
@@ -191,8 +211,8 @@ impl SbrChannelProcessor {
         }
 
         // The low band look-ahead for the PS tool (Annex 8.A.3).
-        for (l, x) in out[QMF_SLOTS..QMF_SLOTS + PS_LOOKAHEAD].iter_mut().enumerate() {
-            let x_low = &self.x_low[QMF_SLOTS + l + T_HF_ADJ];
+        for (l, x) in out[n..n + PS_LOOKAHEAD].iter_mut().enumerate() {
+            let x_low = &self.x_low[n + l + T_HF_ADJ];
             x[..PS_LOOKAHEAD_BANDS].copy_from_slice(&x_low[..PS_LOOKAHEAD_BANDS]);
             x[PS_LOOKAHEAD_BANDS..].fill(ZERO);
         }
@@ -201,9 +221,8 @@ impl SbrChannelProcessor {
         match sbr {
             Some((_, bands, frame)) => {
                 let end = RATE * frame.t_env[frame.num_env];
-                self.l_temp = end.saturating_sub(QMF_SLOTS);
-                self.y_prev[..self.l_temp]
-                    .copy_from_slice(&self.y[QMF_SLOTS..QMF_SLOTS + self.l_temp]);
+                self.l_temp = end.saturating_sub(n);
+                self.y_prev[..self.l_temp].copy_from_slice(&self.y[n..n + self.l_temp]);
                 self.kx_prev = bands.kx;
                 self.m_prev = bands.m;
             }
@@ -231,8 +250,8 @@ fn validate_table(table: &[usize], start: usize, end: usize, exact: bool) -> boo
         && (!exact || (first == start && last == end))
 }
 
-/// Validate the SBR data of a frame against the constraints of the specification and the limits
-/// of the signal processing buffers.
+/// Validate the SBR data of a frame of `num_slots` QMF subsamples (numTimeSlots * RATE) against
+/// the constraints of the specification and the limits of the signal processing buffers.
 ///
 /// Returns false if the data cannot be processed, in which case the frame is processed as if no
 /// SBR data was present.
@@ -240,6 +259,7 @@ pub fn validate_sbr_data(
     header: &SbrHeader,
     bands: &FreqBandTables,
     frame: &SbrChannelFrame,
+    num_slots: usize,
 ) -> bool {
     if header.bs_limiter_gains > 3 {
         return false;
@@ -300,7 +320,9 @@ pub fn validate_sbr_data(
     }
 
     let t_env = &frame.t_env[..=frame.num_env];
-    if !t_env.windows(2).all(|w| w[0] < w[1]) || t_env[frame.num_env] > MAX_TIME_BORDER {
+    if !t_env.windows(2).all(|w| w[0] < w[1])
+        || t_env[frame.num_env] > max_time_border(num_slots).min(MAX_TIME_BORDER)
+    {
         return false;
     }
 
@@ -647,7 +669,7 @@ mod tests {
         for p in &b.patches {
             assert!(p.start_subband + p.num_subbands <= b.k0);
         }
-        assert!(validate_sbr_data(&h, &b, &frame(&b, &[0, 16], true, 1.0, 1.0)));
+        assert!(validate_sbr_data(&h, &b, &frame(&b, &[0, 16], true, 1.0, 1.0), QMF_SLOTS));
 
         // All configurations satisfying the requirements of 4.6.18.3.6 are accepted.
         let mut num_configs = 0;
@@ -667,7 +689,7 @@ mod tests {
                         continue;
                     }
                     let f = frame(&b, &[0, 16], true, 1.0, 1.0);
-                    assert!(validate_sbr_data(&h, &b, &f), "{} {:?} {:?}", fs, h, b);
+                    assert!(validate_sbr_data(&h, &b, &f, QMF_SLOTS), "{} {:?} {:?}", fs, h, b);
                     num_configs += 1;
                 }
             }
@@ -679,7 +701,7 @@ mod tests {
     /// unchanged, delayed by the filterbank delay and t_HFGen - t_HFAdj QMF subsamples.
     #[test]
     fn verify_low_band_only_reconstruction() {
-        let mut proc = SbrChannelProcessor::new();
+        let mut proc = SbrChannelProcessor::new(QMF_SLOTS);
         let mut synthesis = QmfSynthesis::new();
         let mut out = new_out();
 
@@ -716,7 +738,7 @@ mod tests {
         let b = derive_tables(44100, &h);
         let f = frame(&b, &[0, 16], true, 1e6, 1e-3);
 
-        let mut proc = SbrChannelProcessor::new();
+        let mut proc = SbrChannelProcessor::new(QMF_SLOTS);
         let mut prev = new_out();
         let mut out = new_out();
 
@@ -761,7 +783,7 @@ mod tests {
         let b = derive_tables(44100, &h);
         let mut f = frame(&b, &[0, 16], true, 1e6, 1e-3);
 
-        let mut proc = SbrChannelProcessor::new();
+        let mut proc = SbrChannelProcessor::new(QMF_SLOTS);
         let mut out = new_out();
 
         // Inverse filtering off: X_High is a copy of X_Low.
@@ -792,7 +814,7 @@ mod tests {
         };
 
         f.invf_mode = [3; 5];
-        let mut proc = SbrChannelProcessor::new();
+        let mut proc = SbrChannelProcessor::new(QMF_SLOTS);
         for i in 0..3 {
             proc.process(&sine(i), Some(&h), Some(&b), Some(&f), i == 0, &mut out);
         }
@@ -835,7 +857,7 @@ mod tests {
                 }
             }
 
-            let mut proc = SbrChannelProcessor::new();
+            let mut proc = SbrChannelProcessor::new(QMF_SLOTS);
             let mut out = new_out();
             for i in 0..3 {
                 let core = white_noise(&mut lcg, 1000.0);
@@ -889,7 +911,7 @@ mod tests {
         let num_patched: usize = b.patches.iter().map(|p| p.num_subbands).sum();
         let f = frame(&b, &[0, 16], true, 1e8, 2f32.powi(-20));
 
-        let mut proc = SbrChannelProcessor::new();
+        let mut proc = SbrChannelProcessor::new(QMF_SLOTS);
         let mut out = new_out();
         for i in 0..3 {
             let core = white_noise(&mut lcg, 1000.0);
@@ -921,7 +943,7 @@ mod tests {
         let f = frame(&b, &[0, 16], false, 1e4, 1.0);
         let m = b.m;
 
-        let mut proc = SbrChannelProcessor::new();
+        let mut proc = SbrChannelProcessor::new(QMF_SLOTS);
         let mut out = new_out();
         let silence = vec![0.0f32; 1024];
 
@@ -984,7 +1006,7 @@ mod tests {
         };
 
         let silence = vec![0.0f32; 1024];
-        let mut proc = SbrChannelProcessor::new();
+        let mut proc = SbrChannelProcessor::new(QMF_SLOTS);
         let mut out = new_out();
 
         // Frame 0: two envelopes, l_A = 1. The sinusoid is new, so it starts at envelope 1. The
@@ -1024,7 +1046,7 @@ mod tests {
         let h = header(5);
         let b = derive_tables(44100, &h);
         let silence = vec![0.0f32; 1024];
-        let mut proc = SbrChannelProcessor::new();
+        let mut proc = SbrChannelProcessor::new(QMF_SLOTS);
         let mut out = new_out();
 
         let band_energy = |out: &QmfFrame, rows: std::ops::Range<usize>| -> f64 {
@@ -1053,6 +1075,52 @@ mod tests {
         assert!((e2 / 1e2 - 1.0).abs() < 0.2, "{}", e2);
     }
 
+    /// For 960-sample frames (30 QMF subsamples), an SBR frame extending into the next frame
+    /// provides the first QMF subsamples of the HF signal of the next frame, and the time borders
+    /// are limited to numTimeSlots + 3 = 18.
+    #[test]
+    fn verify_frame_overlap_960() {
+        const N: usize = 30;
+
+        let h = header(5);
+        let b = derive_tables(44100, &h);
+        let silence = vec![0.0f32; 960];
+        let mut proc = SbrChannelProcessor::new(N);
+        let mut out = new_out();
+
+        assert!(validate_sbr_data(&h, &b, &frame(&b, &[0, 18], false, 1.0, 1.0), N));
+        assert!(!validate_sbr_data(&h, &b, &frame(&b, &[0, 19], false, 1.0, 1.0), N));
+        assert!(validate_sbr_data(&h, &b, &frame(&b, &[0, 19], false, 1.0, 1.0), QMF_SLOTS));
+
+        let band_energy = |out: &QmfFrame, rows: std::ops::Range<usize>| -> f64 {
+            (b.kx..b.kx + b.m).map(|k| subband_energy(out, k, rows.clone())).sum::<f64>()
+                / b.m as f64
+        };
+
+        // Frame 0 ends at time slot 17, 2 time slots (4 QMF subsamples) into the next frame.
+        let f0 = frame(&b, &[0, 8, 17], false, 1e6, 1.0);
+        proc.process(&silence, Some(&h), Some(&b), Some(&f0), true, &mut out);
+        let e0 = band_energy(&out, 0..N);
+        assert!((e0 / 1e6 - 1.0).abs() < 0.2, "{}", e0);
+
+        // Frame 1 starts at time slot 2 with 100 times less energy, and ends at time slot 15.
+        let f1 = frame(&b, &[2, 9, 15], false, 1e4, 1.0);
+        proc.process(&silence, Some(&h), Some(&b), Some(&f1), false, &mut out);
+        let e_overlap = band_energy(&out, 0..4);
+        let e1 = band_energy(&out, 4..N);
+        assert!((e_overlap / 1e6 - 1.0).abs() < 0.3, "{}", e_overlap);
+        assert!((e1 / 1e4 - 1.0).abs() < 0.2, "{}", e1);
+
+        // The rows after the 30 QMF subsamples and the look-ahead are not written.
+        assert!(out[N + PS_LOOKAHEAD..].iter().flatten().all(|&x| x == ZERO));
+
+        // Frame 2 starts at time slot 0. Frame 1 did not extend into it.
+        let f2 = frame(&b, &[0, 15], false, 1e2, 1.0);
+        proc.process(&silence, Some(&h), Some(&b), Some(&f2), false, &mut out);
+        let e2 = band_energy(&out, 0..N);
+        assert!((e2 / 1e2 - 1.0).abs() < 0.2, "{}", e2);
+    }
+
     /// A change of the frequency band tables: the overlapping QMF subsamples from the previous
     /// frame use the previous SBR range.
     #[test]
@@ -1064,7 +1132,7 @@ mod tests {
         assert!(b1.kx > b0.kx);
 
         let silence = vec![0.0f32; 1024];
-        let mut proc = SbrChannelProcessor::new();
+        let mut proc = SbrChannelProcessor::new(QMF_SLOTS);
         let mut out = new_out();
 
         let f0 = frame(&b0, &[0, 17], false, 1e6, 1.0);
@@ -1091,7 +1159,7 @@ mod tests {
         let mut f_long = frame(&b, &[0, 8, 19], true, 1e6, 1e-3);
         f_long.l_a = Some(2);
 
-        let mut proc = SbrChannelProcessor::new();
+        let mut proc = SbrChannelProcessor::new(QMF_SLOTS);
         let mut out = new_out();
         for i in 0..12 {
             let core = white_noise(&mut lcg, 1000.0);
@@ -1144,7 +1212,7 @@ mod tests {
                 .collect()
         };
 
-        let mut proc = SbrChannelProcessor::new();
+        let mut proc = SbrChannelProcessor::new(QMF_SLOTS);
         let first = run(&mut proc);
         proc.reset();
         let second = run(&mut proc);
@@ -1264,7 +1332,7 @@ mod tests {
     #[test]
     fn verify_robustness() {
         let mut lcg = Lcg(9);
-        let mut proc = SbrChannelProcessor::new();
+        let mut proc = SbrChannelProcessor::new(QMF_SLOTS);
         let mut out = new_out();
         let valid_tables = derive_tables(48000, &header(3));
         let mut num_valid = 0;
@@ -1280,7 +1348,7 @@ mod tests {
             let b = if lcg.chance(0.3) { valid_tables.clone() } else { random_tables(&mut lcg) };
             let f = random_frame(&mut lcg);
 
-            if validate_sbr_data(&h, &b, &f) {
+            if validate_sbr_data(&h, &b, &f, QMF_SLOTS) {
                 num_valid += 1;
             }
 

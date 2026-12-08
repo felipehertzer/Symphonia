@@ -109,6 +109,7 @@ impl ChannelPair {
         // Joint-stereo decoding
         if common_window {
             let bands = self.ics0.get_bands();
+            let short_len = self.ics0.short_window_len();
 
             let mut g = 0;
 
@@ -118,8 +119,8 @@ impl ChannelPair {
                 }
 
                 for sfb in 0..self.ics0.info.max_sfb {
-                    let start = w * 128 + bands[sfb];
-                    let end = w * 128 + bands[sfb + 1];
+                    let start = w * short_len + bands[sfb];
+                    let end = w * short_len + bands[sfb + 1];
 
                     if self.ics1.is_intensity(g, sfb) {
                         // Intensity stereo

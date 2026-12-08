@@ -14,11 +14,16 @@
 
 use symphonia_core::dsp::complex::Complex;
 
-/// Number of SBR time slots per frame, numTimeSlots, for 1024-sample AAC frames.
+/// Number of SBR time slots per frame, numTimeSlots, for 1024-sample AAC frames. This is the
+/// maximum number of time slots of a frame.
 pub const NUM_TIME_SLOTS: usize = 16;
+/// Number of SBR time slots per frame, numTimeSlots, for 960-sample AAC frames.
+pub const NUM_TIME_SLOTS_960: usize = 15;
 /// Number of QMF subsamples per SBR time slot, RATE.
 pub const RATE: usize = 2;
-/// Number of QMF subsamples per frame, numTimeSlots * RATE.
+/// Number of QMF subsamples per frame, numTimeSlots * RATE, for 1024-sample AAC frames. This is the
+/// maximum number of QMF subsamples of a frame, for which the QMF-domain matrices are sized. For
+/// 960-sample frames, only the first 30 QMF subsamples of a frame are used.
 pub const QMF_SLOTS: usize = NUM_TIME_SLOTS * RATE;
 /// Number of subbands of the 64-band QMF domain.
 pub const QMF_BANDS: usize = 64;
@@ -44,13 +49,15 @@ pub const MAX_PATCHES: usize = 5;
 
 /// The 64-band QMF representation of one frame of one channel.
 ///
-/// Rows `0..QMF_SLOTS` hold X(k, l), the output of the SBR tool immediately prior to the 64-band
-/// QMF synthesis filterbank. Rows `QMF_SLOTS..QMF_SLOTS + PS_LOOKAHEAD` hold the low band
-/// look-ahead X_Low(k, l + t_HFAdj) for `k < PS_LOOKAHEAD_BANDS` and are zero for all other
-/// subbands. Together, these form the matrix X_input of Annex 8.A.3.
+/// With n = numTimeSlots * RATE QMF subsamples per frame (32, or 30 for 960-sample frames), rows
+/// `0..n` hold X(k, l), the output of the SBR tool immediately prior to the 64-band QMF synthesis
+/// filterbank. Rows `n..n + PS_LOOKAHEAD` hold the low band look-ahead X_Low(k, l + t_HFAdj) for
+/// `k < PS_LOOKAHEAD_BANDS` and are zero for all other subbands. Together, these form the matrix
+/// X_input of Annex 8.A.3. Any remaining rows are unused.
 pub type QmfFrame = [[Complex<f32>; QMF_BANDS]; QMF_SLOTS + PS_LOOKAHEAD];
 
-/// Output of the PS tool for one channel: X(k, l) for `0 <= l < QMF_SLOTS`.
+/// Output of the PS tool for one channel: X(k, l) for `0 <= l < n`, where n is the number of QMF
+/// subsamples per frame. Any remaining rows are unused.
 pub type QmfSlots = [[Complex<f32>; QMF_BANDS]; QMF_SLOTS];
 
 /// The fields of sbr_header() (Table 4.63).

@@ -140,19 +140,24 @@ impl HybridAnalysis {
     }
 
     /// Compute the hybrid sub subband samples s_k(n) of the sub subbands of the split QMF subbands
-    /// of one frame (8.6.4.3, Annex 8.A.3) and write them to `sub[n][k]` for `k <
-    /// num_sub_qmf_bands`. The history is not updated, see `update_history`.
+    /// of one frame of `num_slots` QMF slots (8.6.4.3, Annex 8.A.3) and write them to `sub[n][k]`
+    /// for `n < num_slots` and `k < num_sub_qmf_bands`. The history is not updated, see
+    /// `update_history`.
     pub fn analyze(
         &self,
         config: StereoBands,
         input: &QmfFrame,
         sub: &mut [[Complex<f32>; MAX_NUM_SUB_QMF_BANDS]; NUM_QMF_SLOTS],
+        num_slots: usize,
     ) {
-        // The QMF samples X_input(p, l) for -6 <= l < 38 of each split QMF subband p.
+        let num_slots = num_slots.min(NUM_QMF_SLOTS);
+
+        // The QMF samples X_input(p, l) for -6 <= l < num_slots + 6 of each split QMF subband p.
         let mut ext = [[Complex::new(0.0, 0.0); EXT_LEN]; MAX_SPLIT_QMF_BANDS];
+        let rows = &input[..num_slots + HYBRID_FILTER_DELAY];
         for (p, x) in ext.iter_mut().enumerate().take(config.num_split_qmf_bands()) {
             x[..HYBRID_FILTER_DELAY].copy_from_slice(&self.history[p]);
-            for (x, row) in x[HYBRID_FILTER_DELAY..].iter_mut().zip(input.iter()) {
+            for (x, row) in x[HYBRID_FILTER_DELAY..].iter_mut().zip(rows) {
                 *x = row[p];
             }
         }
@@ -165,21 +170,24 @@ impl HybridAnalysis {
         for (k, (filter, &p)) in filters.iter().zip(sub_qmf).enumerate() {
             let x = &ext[usize::from(p)];
             let mut s_k = [Complex::new(0.0, 0.0); NUM_QMF_SLOTS];
+            let s_k = &mut s_k[..num_slots];
             for (i, &g) in filter.iter().enumerate() {
                 let start = HYBRID_FILTER_LEN - 1 - i;
-                for (s, &x) in s_k.iter_mut().zip(&x[start..start + NUM_QMF_SLOTS]) {
+                for (s, &x) in s_k.iter_mut().zip(&x[start..start + num_slots]) {
                     *s += g * x;
                 }
             }
-            for (row, s) in sub.iter_mut().zip(s_k) {
+            for (row, &s) in sub.iter_mut().zip(s_k.iter()) {
                 row[k] = s;
             }
         }
     }
 
-    /// Store the last QMF samples of the frame for the hybrid analysis of the next frame.
-    pub fn update_history(&mut self, input: &QmfFrame) {
-        let rows = &input[NUM_QMF_SLOTS - HYBRID_FILTER_DELAY..NUM_QMF_SLOTS];
+    /// Store the last QMF samples of the frame of `num_slots` QMF slots for the hybrid analysis of
+    /// the next frame.
+    pub fn update_history(&mut self, input: &QmfFrame, num_slots: usize) {
+        let num_slots = num_slots.clamp(HYBRID_FILTER_DELAY, NUM_QMF_SLOTS);
+        let rows = &input[num_slots - HYBRID_FILTER_DELAY..num_slots];
         for (p, history) in self.history.iter_mut().enumerate() {
             for (h, row) in history.iter_mut().zip(rows) {
                 *h = row[p];
@@ -239,8 +247,8 @@ mod tests {
             let mut analysis = HybridAnalysis::new();
             let mut sub: Box<SubSlots> = Box::new([[Complex::new(0.0, 0.0); 32]; NUM_QMF_SLOTS]);
             for frame in frames.iter() {
-                analysis.analyze(config, frame, &mut sub);
-                analysis.update_history(frame);
+                analysis.analyze(config, frame, &mut sub, NUM_QMF_SLOTS);
+                analysis.update_history(frame, NUM_QMF_SLOTS);
                 // The sum of the sub subband filters of a QMF subband is a delay of 6 samples,
                 // which is compensated by the look-ahead, so the reconstruction has no delay.
                 for n in 0..NUM_QMF_SLOTS {
@@ -308,8 +316,8 @@ mod tests {
             let mut analysis = HybridAnalysis::new();
             let mut sub: Box<SubSlots> = Box::new([[Complex::new(0.0, 0.0); 32]; NUM_QMF_SLOTS]);
             for (f, frame) in frames.iter().enumerate() {
-                analysis.analyze(config, frame, &mut sub);
-                analysis.update_history(frame);
+                analysis.analyze(config, frame, &mut sub, NUM_QMF_SLOTS);
+                analysis.update_history(frame, NUM_QMF_SLOTS);
                 for (k, &(is_a, g, q_p, qs, p)) in specs.iter().enumerate() {
                     for n in 0..NUM_QMF_SLOTS {
                         let t = (f * NUM_QMF_SLOTS + n) as i64;

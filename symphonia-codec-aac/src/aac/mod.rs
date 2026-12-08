@@ -139,9 +139,9 @@ impl M4AInfo {
         if self.use_sbr() && self.channels == 1 { 2 } else { self.channels }
     }
 
-    /// The number of output frames per decoded frame.
+    /// The number of output frames per decoded frame. The SBR tool doubles the frame length.
     fn output_frames(&self) -> usize {
-        if self.use_sbr() { sbr::SBR_FRAME_LEN } else { self.samples }
+        if self.use_sbr() { 2 * self.samples } else { self.samples }
     }
 
     fn apply_container_hints(&mut self, params: &AudioCodecParameters) {
@@ -220,16 +220,21 @@ fn configure_output(
 struct SbrDecoding {
     /// The SBR state of each syntactic element, in the same order as `AacDecoder::pairs`.
     elements: Vec<sbr::SbrElement>,
-    /// The time-domain output of the AAC core for the channels of one syntactic element.
+    /// The AAC core frame length, 1024 or 960 samples.
+    frame_len: usize,
+    /// The time-domain output of the AAC core for the channels of one syntactic element. The
+    /// first `frame_len` samples of each channel are used.
     core: Box<[[f32; sbr::CORE_FRAME_LEN]; 2]>,
     /// The SBR extension payload being decoded.
     payload: Box<[u8; MAX_FILL_PAYLOAD_LEN]>,
 }
 
 impl SbrDecoding {
-    fn new() -> Self {
+    /// Create the SBR state for an AAC core with frames of `frame_len` samples, 1024 or 960.
+    fn new(frame_len: usize) -> Self {
         SbrDecoding {
             elements: Vec::new(),
+            frame_len,
             core: Box::new([[0.0; sbr::CORE_FRAME_LEN]; 2]),
             payload: Box::new([0; MAX_FILL_PAYLOAD_LEN]),
         }
@@ -240,9 +245,10 @@ impl SbrDecoding {
     /// If `mono_core` is true, the AAC core has a single channel, and the SBR state of a single
     /// channel element includes the parametric stereo tool (Annex 8.A).
     fn add_elements(&mut self, pairs: &[cpe::ChannelPair], mono_core: bool) {
+        let num_time_slots = sbr::num_time_slots(self.frame_len);
         for pair in pairs.iter().skip(self.elements.len()) {
             let num_channels = if pair.is_pair { 2 } else { 1 };
-            self.elements.push(sbr::SbrElement::new(num_channels, mono_core));
+            self.elements.push(sbr::SbrElement::new(num_channels, mono_core, num_time_slots));
         }
     }
 }
@@ -265,8 +271,8 @@ pub struct AacDecoder {
     dsp: dsp::Dsp,
     sbinfo: GASubbandInfo,
     params: AudioCodecParameters,
-    /// The output buffer: 1024 frames per channel at the core sampling rate, or, if SBR is used,
-    /// 2048 frames per channel at the SBR output sampling rate.
+    /// The output buffer: one core frame (1024 or 960 samples) per channel at the core sampling
+    /// rate, or, if SBR is used, twice that at the SBR output sampling rate.
     buf: AudioBuffer<f32>,
     /// The SBR state, if SBR is used.
     sbr: Option<SbrDecoding>,
@@ -320,8 +326,8 @@ impl AacDecoder {
             return unsupported_error("aac: unsupported object type");
         }
 
-        // TODO: Support 960-sample frames.
-        if m4ainfo.samples != 1024 {
+        // 1024-sample frames, or 960-sample frames (frameLengthFlag = 1, e.g., DAB+).
+        if m4ainfo.samples != 1024 && m4ainfo.samples != 960 {
             return unsupported_error("aac: unsupported frame length");
         }
 
@@ -335,25 +341,22 @@ impl AacDecoder {
             return unsupported_error("aac: downsampled sbr is not supported");
         }
 
-        let sbinfo = GASubbandInfo::find(m4ainfo.srate);
+        let sbinfo = if m4ainfo.samples == 960 {
+            GASubbandInfo::find_960(m4ainfo.srate)
+        }
+        else {
+            GASubbandInfo::find(m4ainfo.srate)
+        };
 
         // Clone and amend the codec parameters with information from the extra data, and the
         // output of the SBR and PS tools.
         let mut params = params.clone();
         let buf = configure_output(&m4ainfo, &mut params)?;
 
-        let sbr = if m4ainfo.use_sbr() { Some(SbrDecoding::new()) } else { None };
+        let sbr = if m4ainfo.use_sbr() { Some(SbrDecoding::new(m4ainfo.samples)) } else { None };
+        let dsp = dsp::Dsp::new(m4ainfo.samples);
 
-        Ok(AacDecoder {
-            m4ainfo,
-            opts: *opts,
-            pairs: Vec::new(),
-            dsp: dsp::Dsp::new(),
-            sbinfo,
-            params,
-            buf,
-            sbr,
-        })
+        Ok(AacDecoder { m4ainfo, opts: *opts, pairs: Vec::new(), dsp, sbinfo, params, buf, sbr })
     }
 
     fn set_pair(&mut self, pair_no: usize, channel: usize, pair: bool) -> Result<()> {
@@ -381,7 +384,7 @@ impl AacDecoder {
         match configure_output(&self.m4ainfo, &mut self.params) {
             Ok(buf) => {
                 self.buf = buf;
-                self.sbr = Some(SbrDecoding::new());
+                self.sbr = Some(SbrDecoding::new(self.m4ainfo.samples));
                 Ok(())
             }
             Err(err) => {
@@ -534,7 +537,8 @@ impl AacDecoder {
             self.enable_sbr()?;
         }
 
-        let sbr = self.sbr.get_or_insert_with(SbrDecoding::new);
+        let frame_len = self.m4ainfo.samples;
+        let sbr = self.sbr.get_or_insert_with(|| SbrDecoding::new(frame_len));
 
         // Copy the payload, (count - 1) bytes followed by 4 bits, to a byte-aligned buffer.
         let payload = &mut sbr.payload[..count];
@@ -585,11 +589,14 @@ impl AacDecoder {
         // data in this frame (4.6.18.5).
         sbr.add_elements(pairs, self.m4ainfo.channels == 1);
 
+        let frame_len = sbr.frame_len;
+
         for (pair, element) in pairs.iter_mut().zip(sbr.elements.iter_mut()) {
             let num_channels = element.num_channels();
 
             // The SBR tool operates on the core signal at the scale of the specification.
             for (ch, core) in sbr.core.iter_mut().enumerate().take(num_channels) {
+                let core = &mut core[..frame_len];
                 pair.synth_channel_to_buf(&mut self.dsp, rate_idx, ch, core);
                 for sample in core.iter_mut() {
                     *sample *= SPEC_PCM_SCALE;
@@ -597,7 +604,7 @@ impl AacDecoder {
             }
 
             let [core0, core1] = &*sbr.core;
-            let core: [&[f32]; 2] = [core0, core1];
+            let core: [&[f32]; 2] = [&core0[..frame_len], &core1[..frame_len]];
             let core = &core[..num_channels.min(2)];
 
             // The output channels of the element start at the first core channel of the element.
@@ -1070,18 +1077,18 @@ mod tests {
             element.decode_payload(&payload.buf, payload.len, false, 2 * CORE_RATE)
         };
 
-        let mut ps = sbr::SbrElement::new(1, true);
+        let mut ps = sbr::SbrElement::new(1, true, sbr::types::NUM_TIME_SLOTS);
         assert!(!decode_with(&mut ps, &sbr_sce_payload(false, true)));
         assert!(decode_with(&mut ps, &sbr_sce_payload(true, true)));
         assert!(decode_with(&mut ps, &sbr_sce_payload(false, true)));
         assert!(decode_with(&mut ps, &sbr_sce_payload(false, false)));
 
         // ps_data() is skipped by an element without PS.
-        let mut sce = sbr::SbrElement::new(1, false);
+        let mut sce = sbr::SbrElement::new(1, false, sbr::types::NUM_TIME_SLOTS);
         assert!(decode_with(&mut sce, &sbr_sce_payload(true, true)));
         assert!(decode_with(&mut sce, &sbr_sce_payload(false, false)));
 
-        let mut cpe = sbr::SbrElement::new(2, false);
+        let mut cpe = sbr::SbrElement::new(2, false, sbr::types::NUM_TIME_SLOTS);
         assert!(decode_with(&mut cpe, &sbr_cpe_payload(true)));
         assert!(decode_with(&mut cpe, &sbr_cpe_payload(false)));
     }
@@ -1438,6 +1445,200 @@ mod tests {
             // Without IID and ICC parameters, the left and right channels are identical.
             for (l, r) in out[0].iter().zip(&out[1]) {
                 assert!((l - r).abs() <= 1e-6 * (1.0 + l.abs()));
+            }
+        }
+    }
+
+    /// The AudioSpecificConfig of a DAB+ subchannel (ETSI TS 102 563): AAC LC with 960-sample
+    /// frames (frameLengthFlag = 1), and SBR and PS signalled by sync extensions.
+    fn dab_asc(core_rate_idx: u32, stereo: bool, sbr_rate_idx: Option<u32>, ps: bool) -> BitWriter {
+        let mut asc = BitWriter::default();
+        asc.put(2, 5); // audioObjectType = AAC LC
+        asc.put(core_rate_idx, 4); // samplingFrequencyIndex
+        asc.put(if stereo { 2 } else { 1 }, 4); // channelConfiguration
+        asc.put_bool(true); // frameLengthFlag: 960-sample frames
+        asc.put_bool(false); // dependsOnCoreCoder
+        asc.put_bool(false); // extensionFlag
+        if let Some(sbr_rate_idx) = sbr_rate_idx {
+            asc.put(0x2b7, 11); // syncExtensionType
+            asc.put(5, 5); // extensionAudioObjectType = SBR
+            asc.put_bool(true); // sbrPresentFlag
+            asc.put(sbr_rate_idx, 4); // extensionSamplingFrequencyIndex
+            if ps {
+                asc.put(0x548, 11); // syncExtensionType
+                asc.put_bool(true); // psPresentFlag
+            }
+        }
+        asc
+    }
+
+    /// An sbr_extension_data() payload like `sbr_sce_payload` (or, if `cpe` is true, like
+    /// `sbr_cpe_payload`) for the SBR sampling frequency `fs_sbr`.
+    fn sbr_payload(fs_sbr: u32, cpe: bool, header: bool, ps: bool) -> BitWriter {
+        use crate::aac::sbr::bands::derive_freq_band_tables;
+        use crate::aac::sbr::types::SbrHeader;
+
+        // The header written by put_sbr_header.
+        let h = SbrHeader {
+            bs_amp_res: true,
+            bs_start_freq: 5,
+            bs_stop_freq: 8,
+            bs_xover_band: 0,
+            bs_freq_scale: 2,
+            bs_alter_scale: true,
+            bs_noise_bands: 2,
+            bs_limiter_bands: 2,
+            bs_limiter_gains: 2,
+            bs_interpol_freq: true,
+            bs_smoothing_mode: true,
+        };
+        let tables = derive_freq_band_tables(&h, fs_sbr).unwrap();
+        let num_low = tables.f_table_low.len() - 1;
+        let num_noise = tables.f_table_noise.len() - 1;
+        let num_channels = if cpe { 2 } else { 1 };
+
+        let mut w = BitWriter::default();
+        put_sbr_header(&mut w, header);
+        w.put_bool(false); // bs_data_extra
+        if cpe {
+            w.put_bool(false); // bs_coupling
+        }
+        for _ in 0..num_channels {
+            put_sbr_grid(&mut w);
+        }
+        for _ in 0..num_channels {
+            put_sbr_dtdf(&mut w);
+        }
+        for _ in 0..num_channels {
+            for _ in 0..num_noise {
+                w.put(1, 2); // bs_invf_mode
+            }
+        }
+        for _ in 0..num_channels {
+            w.put(48, 7); // bs_env_start_value_level
+            for _ in 1..num_low {
+                w.put_huff(SbrHuffmanTable::FEnv1_5dB, 0);
+            }
+        }
+        for _ in 0..num_channels {
+            w.put(4, 5); // bs_noise_start_value_level
+            for _ in 1..num_noise {
+                w.put_huff(SbrHuffmanTable::FEnv3_0dB, 0);
+            }
+        }
+        for _ in 0..num_channels {
+            w.put_bool(false); // bs_add_harmonic_flag
+        }
+        w.put_bool(ps); // bs_extended_data
+        if ps {
+            // ps_data() as in sbr_sce_payload.
+            w.put(2, 4); // bs_extension_size
+            w.put(2, 2); // bs_extension_id = EXTENSION_ID_PS
+            w.put_bool(true); // enable_ps_header
+            w.put_bool(false); // enable_iid
+            w.put_bool(false); // enable_icc
+            w.put_bool(false); // enable_ext
+            w.put_bool(false); // frame_class
+            w.put(1, 2); // num_env_idx
+            w.put(0, 7); // bs_fill_bits of sbr_extension()
+        }
+        put_sbr_fill_bits(&mut w);
+        w
+    }
+
+    /// A raw_data_block() with a channel pair element followed by an SBR fill element, if `sbr`
+    /// is provided.
+    fn cpe_block(noise: bool, sbr: Option<&BitWriter>) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        put_cpe(&mut w, noise);
+        if let Some(sbr) = sbr {
+            put_fill(&mut w, EXT_SBR_DATA, sbr);
+        }
+        finish(w)
+    }
+
+    #[test]
+    fn verify_960_sample_frames_lc() {
+        // AAC LC with 960-sample frames, as used by DAB+ at 48 and 32 kHz.
+        for (rate_idx, rate) in [(3, 48000), (5, 32000)] {
+            for stereo in [false, true] {
+                let mut dec =
+                    new_decoder_asc(&dab_asc(rate_idx, stereo, None, false), None).unwrap();
+                let num_channels = if stereo { 2 } else { 1 };
+                assert_output(&dec, rate, num_channels, 0);
+                assert!(dec.sbr.is_none());
+
+                for _ in 0..4 {
+                    let block = if stereo { cpe_block(true, None) } else { sce_block(true, None) };
+                    decode(&mut dec, &block).unwrap();
+                    assert_output(&dec, rate, num_channels, 960);
+                    let out = output(&dec);
+                    assert!(out.iter().flatten().all(|s| s.is_finite()));
+                    assert!(out.iter().all(|ch| energy(ch) > 0.0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verify_960_sample_frames_sbr() {
+        // HE-AAC with 960-sample core frames, as used by DAB+: a core sampling rate of 24 or
+        // 16 kHz, and an output of 1920 samples per frame at 48 or 32 kHz.
+        for (core_idx, sbr_idx, rate) in [(6, 3, 48000), (8, 5, 32000)] {
+            for stereo in [false, true] {
+                let asc = dab_asc(core_idx, stereo, Some(sbr_idx), false);
+                let mut upsampled = new_decoder_asc(&asc, None).unwrap();
+                let mut sbr = new_decoder_asc(&asc, None).unwrap();
+                assert_output(&sbr, rate, 2, 0);
+
+                let mut diff = 0.0;
+                for i in 0..6 {
+                    let payload = sbr_payload(rate, stereo, i == 0, false);
+                    let (plain, with_sbr) = if stereo {
+                        (cpe_block(false, None), cpe_block(false, Some(&payload)))
+                    }
+                    else {
+                        (sce_block(false, None), sce_block(false, Some(&payload)))
+                    };
+                    decode(&mut upsampled, &plain).unwrap();
+                    decode(&mut sbr, &with_sbr).unwrap();
+                    assert_output(&upsampled, rate, 2, 1920);
+                    assert_output(&sbr, rate, 2, 1920);
+
+                    let a = output(&upsampled);
+                    let b = output(&sbr);
+                    assert!(a.iter().flatten().all(|&s| s == 0.0));
+                    assert!(b.iter().flatten().all(|s| s.is_finite()));
+                    diff += b.iter().map(|ch| energy(ch)).sum::<f64>();
+                }
+
+                // The SBR data is decoded: the SBR tool adds the noise floor in the high band.
+                assert!(diff > 0.0, "{rate} {stereo}");
+            }
+        }
+    }
+
+    #[test]
+    fn verify_960_sample_frames_ps() {
+        // HE-AAC v2 with 960-sample core frames: a mono core with PS.
+        for (core_idx, sbr_idx, rate) in [(6, 3, 48000), (8, 5, 32000)] {
+            let mut dec =
+                new_decoder_asc(&dab_asc(core_idx, false, Some(sbr_idx), true), None).unwrap();
+            assert_output(&dec, rate, 2, 0);
+
+            for i in 0..6 {
+                let block = sce_block(true, Some(&sbr_payload(rate, false, i == 0, i != 3)));
+                decode(&mut dec, &block).unwrap();
+                assert_output(&dec, rate, 2, 1920);
+
+                let out = output(&dec);
+                assert!(out.iter().flatten().all(|s| s.is_finite()));
+                assert!(energy(&out[0]) > 0.0);
+
+                // Without IID and ICC parameters, the left and right channels are identical.
+                for (l, r) in out[0].iter().zip(&out[1]) {
+                    assert!((l - r).abs() <= 1e-6 * (1.0 + l.abs()));
+                }
             }
         }
     }

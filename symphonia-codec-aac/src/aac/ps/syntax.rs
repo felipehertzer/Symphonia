@@ -14,7 +14,7 @@ use symphonia_core::io::ReadBitsLtr;
 use super::huffman::{self, HuffTree};
 use super::tables::{
     ICC_MAX_INDEX, IID_MAX_INDEX_DEFAULT, IID_MAX_INDEX_FINE, MAX_NR_PAR_BANDS, MAX_NUM_ENV,
-    NR_ICC_PAR_TAB, NR_IID_PAR_TAB, NR_IPDOPD_PAR_TAB, NUM_ENV_TAB, NUM_QMF_SLOTS, StereoBands,
+    NR_ICC_PAR_TAB, NR_IID_PAR_TAB, NR_IPDOPD_PAR_TAB, NUM_ENV_TAB, StereoBands,
 };
 
 /// Reads bits from a bitstream without ever exceeding a budget of bits.
@@ -292,6 +292,7 @@ fn first_time_base_trusted(
 fn parse_ps_data<B: ReadBitsLtr>(
     state: &PsSyntaxState,
     r: &mut BitBudget<'_, B>,
+    num_slots: usize,
     header_present: &mut bool,
 ) -> Result<(PsFrame, bool)> {
     let mut frame = PsFrame::DEFAULT;
@@ -334,9 +335,9 @@ fn parse_ps_data<B: ReadBitsLtr>(
         }
     }
     else {
-        // FIX_BORDERS (8.6.4.6.2).
+        // FIX_BORDERS (8.6.4.6.2), with numQMFSlots = num_slots.
         for e in 0..num_env {
-            frame.border_position[e] = NUM_QMF_SLOTS * (e + 1) / num_env - 1;
+            frame.border_position[e] = num_slots * (e + 1) / num_env - 1;
         }
     }
 
@@ -523,7 +524,8 @@ fn read_ps_extension_v0<B: ReadBitsLtr>(
 }
 
 /// Read ps_data() (Table 8.9), reading at most `num_bits_left` bits, and return the number of bits
-/// read.
+/// read. `num_slots` is numQMFSlots, the number of QMF slots of a frame: 32, or 30 for 960-sample
+/// AAC frames.
 ///
 /// On success, the decoded element is written to `frame` and `state` is updated. On error, `state`
 /// is unchanged except that it is marked as not synchronized, since the reference for time
@@ -534,11 +536,12 @@ pub(super) fn read_ps_data<B: ReadBitsLtr>(
     state: &mut PsSyntaxState,
     bs: &mut B,
     num_bits_left: usize,
+    num_slots: usize,
     frame: &mut PsFrame,
 ) -> Result<usize> {
     let mut r = BitBudget::new(bs, num_bits_left);
     let mut header_present = false;
-    match parse_ps_data(state, &mut r, &mut header_present) {
+    match parse_ps_data(state, &mut r, num_slots, &mut header_present) {
         Ok((parsed, sync)) => {
             state.header = parsed.header;
             state.header_received |= header_present;
@@ -656,13 +659,14 @@ pub(super) mod test_util {
 mod tests {
     use super::test_util::BitWriter;
     use super::*;
+    use crate::aac::ps::tables::NUM_QMF_SLOTS;
     use symphonia_core::io::{BitReaderLtr, FiniteBitStream};
 
     fn parse(state: &mut PsSyntaxState, w: &BitWriter, budget: usize) -> Result<(PsFrame, usize)> {
         let bytes = w.bytes();
         let mut bs = BitReaderLtr::new(&bytes);
         let mut frame = PsFrame::DEFAULT;
-        let used = read_ps_data(state, &mut bs, budget, &mut frame)?;
+        let used = read_ps_data(state, &mut bs, budget, NUM_QMF_SLOTS, &mut frame)?;
         // The bit reader position must match the number of bits reported.
         assert_eq!(bytes.len() * 8 - bs.bits_left() as usize, used);
         Ok((frame, used))
